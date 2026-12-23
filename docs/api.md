@@ -14,8 +14,9 @@ Session and artifact deletion, restart recovery for pending deletions, and
 30-day retention cleanup are also available.
 The API also supports persistent raster reference links and immutable
 generation-reference snapshots. The bundled LiteLLM image-edit adapter is
-disabled by default; an operator may explicitly enable it for testing, but
-the deployed route's support and limits have not been verified.
+disabled by default; an operator may explicitly enable it for testing.
+Direct tests reported by the user support one reference on a specific
+IONOS/LiteLLM route, but the complete Shape Journey route remains unverified.
 Deletion requests operate on one session or artifact at a time and do not
 accept a body.
 
@@ -110,16 +111,21 @@ or provider systems is not guaranteed.
 Users must be told before generation that selected references and optional
 instructions go to the configured provider, that references guide but do
 not guarantee visual consistency, and that session cleanup starts after 30
-days of inactivity subject to operation blockers. IONOS/LiteLLM
-interoperability has not been live-tested; paid tests require explicit
-approval. Retention, privacy and access control must be revisited before
-public deployment.
+days of inactivity subject to operation blockers. A user-reported live
+provider test succeeded with one reference, but not with multiple references;
+the complete Shape Journey integration has not been live-tested. Paid tests
+require explicit approval. Retention, privacy and access control must be
+revisited before public deployment.
 
 To opt in to an experimental LiteLLM test, set
 `SHAPEJOURNEY_LITELLM_REFERENCE_EDITS=true` in the Compose environment.
+Set `LITELLM_BASE_URL`, `LITELLM_API_KEY`, and `LITELLM_IMAGE_MODEL` to real
+values reachable from the API container; the example placeholder key and
+model and unresolved `${...}` values are rejected before handoff.
 `SHAPEJOURNEY_LITELLM_REFERENCE_MAX_COUNT` and
 `SHAPEJOURNEY_LITELLM_REFERENCE_MAX_CANDIDATES` default to `1`; increase them
-only when deliberately testing the route's actual limits. The client must
+only when deliberately testing the route's actual limits. For the reported
+route, keep both at `1`: repeated multipart images failed. The client must
 set `candidate_count` within the advertised limit. Capability discovery
 reports `state: "supported"`, `reason: "operator_enabled_unverified"`, and
 `verification: "unverified"` when this override is enabled. This means the
@@ -128,8 +134,9 @@ was verified. Without the override, the state is `unknown` and generation
 with references is rejected. Text-only generation is unchanged.
 
 When enabled, the adapter sends normalized references as ordered multipart
-`image` fields to LiteLLM `/images/edits`, with the pinned instruction in
-the prompt. Limits apply to the entire encoded request. Test first with
+``image` fields to LiteLLM `/images/edits`, with the pinned instruction in
+the prompt. Limits apply to the entire encoded request. The API accepts PNG
+and JPEG uploads but normalizes both to PNG before provider handoff. Test with
 synthetic images; a provider may reject the request or support fewer inputs
 than configured. Never automatically repeat a potentially billable call.
 

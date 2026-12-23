@@ -135,6 +135,41 @@ def test_limits_are_configurable_and_enforced(monkeypatch, tmp_path):
         create_app(SQLiteStore(tmp_path / "other.sqlite3"))
 
 
+@pytest.mark.parametrize(
+    ("name", "placeholder"),
+    [
+        ("LITELLM_API_KEY", "replace-me"),
+        ("LITELLM_IMAGE_MODEL", "your-image-model"),
+        ("LITELLM_BASE_URL", "http://${LITELLM_HOST}/v1"),
+        ("LITELLM_API_KEY", "${LITELLM_API_KEY}"),
+        ("LITELLM_IMAGE_MODEL", "${LITELLM_IMAGE_MODEL}"),
+    ],
+)
+def test_unresolved_litellm_configuration_rejected_before_handoff(tmp_path, monkeypatch, name, placeholder):
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://provider.test/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-token")
+    monkeypatch.setenv("LITELLM_IMAGE_MODEL", "test-model")
+    monkeypatch.setenv("SHAPEJOURNEY_LITELLM_REFERENCE_EDITS", "true")
+    monkeypatch.setenv(name, placeholder)
+    client = TestClient(create_app(SQLiteStore(tmp_path / "api.sqlite3")))
+    session_id = session(client, "create", approved=True)
+    ref = upload(client, session_id, "upload", 2).json()["id"]
+    capability = client.get("/api/v1/capabilities").json()["reference_images"]["generation"]
+    assert capability["state"] == "unknown"
+    assert capability["reason"] == "image_provider_unavailable"
+    result = client.post(
+        f"/api/v1/sessions/{session_id}/generations",
+        headers={"Idempotency-Key": "generate", "If-Match": '"session-3"'},
+        json={"candidate_count": 1, "reference_ids": [ref]},
+    )
+    assert result.status_code == 503
+    assert result.json()["error"]["code"] == "image_provider_unavailable"
+    assert "placeholder" in result.json()["error"]["message"]
+    assert placeholder not in result.text
+    lookup = client.post("/api/v1/requests/lookup", json={"idempotency_key": "generate"})
+    assert lookup.json()["status"] == "not_found"
+
+
 def test_reference_generation_snapshot_instruction_unlink_and_reuse(tmp_path):
     database = tmp_path / "api.sqlite3"
     provider = FakeReferenceProvider()

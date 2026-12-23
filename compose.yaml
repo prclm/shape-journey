@@ -33,6 +33,8 @@ services:
       LITELLM_REFINEMENT_MODEL: ${LITELLM_REFINEMENT_MODEL:-}
     volumes:
       - shapejourney-data:/var/lib/shapejourney
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     expose:
       - "8000"
 

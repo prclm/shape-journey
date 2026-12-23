@@ -323,6 +323,16 @@ def _configured_image_provider() -> ImageProvider:
             "image_provider_unavailable",
             "Image generation is not configured for this service.",
         )
+    if (
+        api_key == "replace-me"
+        or model == "your-image-model"
+        or any("${" in value for value in (base_url, api_key, model))
+    ):
+        raise APIError(
+            503,
+            "image_provider_unavailable",
+            "The image provider configuration contains unresolved placeholders.",
+        )
     try:
         enabled, max_count, max_candidates = _litellm_reference_settings()
         return LiteLLMProvider(
@@ -670,15 +680,20 @@ def create_app(
     @app.get("/api/v1/capabilities")
     def capabilities() -> dict[str, object]:
         provider = image_provider
+        configuration_error = None
         if provider is None:
             try:
                 provider = _configured_image_provider()
-            except APIError:
+            except APIError as exc:
+                configuration_error = exc
                 provider = None
+        generation_capability = reference_capability(provider, reference_limits)
+        if configuration_error is not None:
+            generation_capability["reason"] = "image_provider_unavailable"
         return {"reference_images": {
             "contract": "reference-images-v1",
             "storage": "available",
-            "generation": reference_capability(provider, reference_limits),
+            "generation": generation_capability,
             "limits": reference_limits.snapshot(),
         }}
 
@@ -1266,10 +1281,12 @@ def create_app(
             except UnicodeEncodeError as exc:
                 raise APIError(422, "invalid_reference_selection", "The reference instruction must be valid Unicode.") from exc
         provider = image_provider
+        configuration_error = None
         if provider is None:
             try:
                 provider = _configured_image_provider()
-            except APIError:
+            except APIError as exc:
+                configuration_error = exc
                 provider = None
         settings: dict[str, object] = {
             "threshold": 128,
@@ -1286,6 +1303,8 @@ def create_app(
         def preflight(
             connection: sqlite3.Connection, images: list[sqlite3.Row], brief_json: str,
         ) -> str:
+            if configuration_error is not None:
+                raise configuration_error
             brief = _brief_from_dict(json.loads(brief_json))
             prompt = build_prompt(brief) + "\n\nAvoid: " + NEGATIVE_PROMPT
             _, route_id = prepare_reference_request(

@@ -3,9 +3,12 @@
 **Status: partially agreed and partially implemented.** Reference storage,
 API routes, configurable limits, and a provider interface are implemented.
 The LiteLLM image-edit adapter is disabled by default and has only been
-tested against a local synthetic server. An operator can explicitly enable
-it to test a real route; doing so does not verify that route. Exact defaults,
-schemas, and integration details still require agreement with Open Plotter.
+tested against a local synthetic server. User-reported direct live tests
+confirmed one reference on a specific route; the complete Shape Journey
+integration remains unverified. An operator can explicitly enable the
+adapter to test a real route; doing so does not verify that route. Exact
+defaults, schemas, and integration details still require agreement with Open
+Plotter.
 
 The existing [HTTP API](api.md) uses `/api/v1`, persistent sessions (called
 designs in the product), session ETags, idempotency keys, durable operations,
@@ -410,8 +413,29 @@ the specified model, while the model's descriptive page has been reported as
 listing text input only; neither establishes edit support. Remote URLs
 accepted by IONOS are **not** accepted by this proposed client-facing API.
 
-Real IONOS/LiteLLM route tested: **no**. No customer images or paid calls
-were made. Before marking capability supported:
+### User-reported direct route tests
+
+The user reports direct live `/v1/images/edits` tests with synthetic images
+and `n=1` on one configured LiteLLM/model route:
+
+| Multipart `image` parts | PNG | JPEG |
+| --- | --- | --- |
+| 1 | HTTP 200; output visibly reflected the reference | HTTP 200; output visibly reflected the reference |
+| 2 | HTTP 400 | HTTP 400 |
+| 3 | HTTP 400 | HTTP 400 |
+
+The reported errors mentioned multiple images; the rejecting component is
+unknown. JSON data URLs to `/images/edits` returned HTTP 400 or 422; a
+JSON data URL sent to `/images/generations` returned HTTP 200 but no
+recognizable reference use. Other multi-image encodings and routes remain
+unverified. The user also reports unresolved credential and model
+placeholders in the ShapeBuddy container; correct these before end-to-end
+testing. These results do not establish which LiteLLM or IONOS limits apply
+to other deployments.
+
+Shape Journey's end-to-end route has **not** been live-tested. No customer
+images or paid calls were made from this repository's implementation
+session. Before relying on the route in production:
 
 1. Record the deployed LiteLLM version, provider configuration, exact model
    alias and upstream model, endpoint and region; check current LiteLLM and
