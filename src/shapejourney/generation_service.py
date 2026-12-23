@@ -8,9 +8,10 @@ import uuid
 
 from PIL import Image
 
-from .api_store import CandidateNotReady, SQLiteStore
+from .api_store import CandidateNotReady, SQLiteStore, SessionDeleting
 from .artifact_storage import ArtifactStorage
 from .brief import Constraints, DesignBrief, validate_brief
+from .deletion_service import DeletionService
 from .operations import OperationService, ProviderOutcomeUnknown, ProviderRejected, ProviderResult
 from .pipeline import process_candidate, write_processing_artifacts
 from .prompt import NEGATIVE_PROMPT, build_prompt
@@ -35,10 +36,12 @@ class GenerationService:
         store: SQLiteStore,
         artifacts: ArtifactStorage,
         provider: ImageProvider | None,
+        deletion_service: DeletionService | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
         self.provider = provider
+        self.deletion_service = deletion_service
         self.operations = OperationService(store)
 
     def run_generation(self, generation_id: str) -> None:
@@ -83,6 +86,15 @@ class GenerationService:
                     "The image provider returned an unexpected number of candidates.",
                 )
 
+            if self.store.is_session_deleting(generation["session_id"]):
+                self.store.set_generation_state(
+                    generation_id,
+                    "cancelled",
+                    "session_deleting",
+                    "The session was marked for deletion while the provider request was running.",
+                )
+                return ProviderResult(result_resource_id=generation_id)
+
             try:
                 candidate_rows = generation["candidates"]
                 run_ids = []
@@ -92,6 +104,14 @@ class GenerationService:
                         run_ids.append(run_id)
                 for run_id in run_ids:
                     self.run_processing(run_id)
+            except SessionDeleting:
+                self.store.set_generation_state(
+                    generation_id,
+                    "cancelled",
+                    "session_deleting",
+                    "The session was marked for deletion while candidates were being recorded.",
+                )
+                return ProviderResult(result_resource_id=generation_id)
             except Exception as exc:
                 self.store.set_generation_state(
                     generation_id,
@@ -103,17 +123,23 @@ class GenerationService:
             self.store.set_generation_state(generation_id, "completed")
             return ProviderResult(result_resource_id=generation_id)
 
-        started = self.operations.execute_reserved(operation_id, provider_call)
-        if not started:
-            self.store.set_generation_state(
-                generation_id,
-                "cancelled",
-                "cancelled_before_handoff",
-                "The generation was cancelled before provider handoff.",
-            )
+        try:
+            started = self.operations.execute_reserved(operation_id, provider_call)
+            if not started:
+                self.store.set_generation_state(
+                    generation_id,
+                    "cancelled",
+                    "cancelled_before_handoff",
+                    "The generation was cancelled before provider handoff.",
+                )
+        finally:
+            self._process_deletions(generation["session_id"])
 
     def run_processing(self, run_id: str) -> None:
         if not self.store.begin_processing_run(run_id):
+            run = self.store.get_processing_run(run_id)
+            if run is not None:
+                self._process_deletions(str(run["session_id"]))
             return
         run = self.store.get_processing_run(run_id)
         if run is None:
@@ -125,14 +151,16 @@ class GenerationService:
                 "candidate_image_unavailable",
                 "The saved candidate image is unavailable.",
             )
+            self._process_deletions(str(run["session_id"]))
             return
         artifact = self.store.get_artifact(candidate["raw_artifact_id"])
-        if artifact is None:
+        if artifact is None or artifact["state"] != "available":
             self.store.fail_processing_run(
                 run_id,
                 "candidate_image_unavailable",
                 "The saved candidate image is unavailable.",
             )
+            self._process_deletions(str(run["session_id"]))
             return
 
         try:
@@ -173,17 +201,22 @@ class GenerationService:
                     for kind, path in paths.items()
                     if kind in _ARTIFACT_FORMATS
                 ]
-            self.store.complete_processing_run(
+            completed = self.store.complete_processing_run(
                 run_id,
                 artifact_records,
                 processed.report,
             )
+            if not completed:
+                for artifact_record in artifact_records:
+                    self.artifacts.path(str(artifact_record["id"])).unlink(missing_ok=True)
         except Exception as exc:
             self.store.fail_processing_run(
                 run_id,
                 "candidate_processing_failed",
                 f"{type(exc).__name__}: {exc}",
             )
+        finally:
+            self._process_deletions(str(run["session_id"]))
 
     def _receive_candidate(
         self,
@@ -221,13 +254,21 @@ class GenerationService:
                 f"{type(exc).__name__}: {exc}",
             )
             return None
-        self.store.record_candidate_arrival(
-            candidate_id,
-            artifact,
-            run_id,
-            settings,
-        )
+        try:
+            self.store.record_candidate_arrival(
+                candidate_id,
+                artifact,
+                run_id,
+                settings,
+            )
+        except SessionDeleting:
+            self.artifacts.path(str(artifact["id"])).unlink(missing_ok=True)
+            raise
         return run_id
+
+    def _process_deletions(self, session_id: str) -> None:
+        if self.deletion_service is not None:
+            self.deletion_service.process_pending_deletions(session_id)
 
     def _save_artifact(
         self,

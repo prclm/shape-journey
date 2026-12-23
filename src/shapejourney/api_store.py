@@ -37,11 +37,19 @@ class IdempotencyExpired(Exception):
     pass
 
 
+class IdempotencyResourceDeleted(Exception):
+    pass
+
+
 class GenerationStateConflict(Exception):
     pass
 
 
 class SessionNotFound(Exception):
+    pass
+
+
+class ArtifactNotFound(Exception):
     pass
 
 
@@ -77,7 +85,19 @@ class OperationStateConflict(Exception):
     pass
 
 
+class ProviderOutcomeNotUnknown(Exception):
+    pass
+
+
 class StaleOperation(Exception):
+    pass
+
+
+class SessionDeleting(Exception):
+    pass
+
+
+class DeletionConflict(Exception):
     pass
 
 
@@ -112,6 +132,8 @@ class SQLiteStore:
                     idea TEXT NOT NULL,
                     current_revision INTEGER NOT NULL,
                     session_version INTEGER NOT NULL,
+                    deletion_state TEXT NOT NULL DEFAULT 'active',
+                    deletion_operation_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -173,6 +195,7 @@ class SQLiteStore:
                     target_path TEXT NOT NULL,
                     request_fingerprint TEXT NOT NULL,
                     idempotency_key TEXT NOT NULL UNIQUE,
+                    session_id TEXT,
                     state TEXT NOT NULL CHECK (
                         state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'outcome_unknown')
                     ),
@@ -218,6 +241,7 @@ class SQLiteStore:
                     report_json TEXT,
                     error_code TEXT,
                     error_message TEXT,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -244,6 +268,34 @@ class SQLiteStore:
                     ON artifacts(candidate_id, created_at);
                 CREATE INDEX IF NOT EXISTS artifacts_run_idx
                     ON artifacts(run_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS deletion_operations (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK (kind IN ('session', 'artifact')),
+                    session_id TEXT,
+                    artifact_id TEXT,
+                    state TEXT NOT NULL CHECK (
+                        state IN ('queued', 'waiting', 'blocked', 'running', 'succeeded', 'failed')
+                    ),
+                    stage TEXT NOT NULL,
+                    blockers_json TEXT NOT NULL DEFAULT '[]',
+                    error_code TEXT,
+                    error_message TEXT,
+                    operation_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS deletion_operations_state_idx
+                    ON deletion_operations(state);
+                CREATE INDEX IF NOT EXISTS deletion_operations_session_idx
+                    ON deletion_operations(session_id, state);
+                CREATE TABLE IF NOT EXISTS deleted_resources (
+                    kind TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    deletion_operation_id TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    PRIMARY KEY (kind, resource_id)
+                );
                 """
             )
             idempotency_columns = {
@@ -276,6 +328,47 @@ class SQLiteStore:
             for name, definition in artifact_migrations.items():
                 if name not in artifact_columns:
                     connection.execute(f"ALTER TABLE artifacts ADD COLUMN {name} {definition}")
+            session_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(sessions)")
+            }
+            for name, definition in {
+                "deletion_state": "TEXT NOT NULL DEFAULT 'active'",
+                "deletion_operation_id": "TEXT",
+            }.items():
+                if name not in session_columns:
+                    connection.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
+            operation_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(operations)")
+            }
+            if "session_id" not in operation_columns:
+                connection.execute("ALTER TABLE operations ADD COLUMN session_id TEXT")
+            connection.execute(
+                """
+                UPDATE operations SET session_id = (
+                    SELECT g.session_id FROM generations g
+                    WHERE g.operation_id = operations.id
+                )
+                WHERE session_id IS NULL AND EXISTS (
+                    SELECT 1 FROM generations g WHERE g.operation_id = operations.id
+                )
+                """
+            )
+            connection.execute(
+                """
+                UPDATE operations SET session_id = (
+                    SELECT s.id FROM sessions s
+                    WHERE operations.target_path = '/api/v1/sessions/' || s.id || '/refinement'
+                )
+                WHERE session_id IS NULL AND kind = 'refinement'
+                """
+            )
+            run_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(processing_runs)")
+            }
+            if "cancel_requested" not in run_columns:
+                connection.execute(
+                    "ALTER TABLE processing_runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0"
+                )
 
     def recover_interrupted_operations(self) -> None:
         now = _timestamp(_utc_now())
@@ -472,6 +565,8 @@ class SQLiteStore:
                 raise SessionNotFound
             if session["session_version"] != expected_session_version:
                 raise StaleSession
+            if session["deletion_state"] != "active":
+                raise SessionDeleting
             revision = connection.execute(
                 """
                 SELECT brief_json, approval_state FROM brief_revisions
@@ -511,10 +606,10 @@ class SQLiteStore:
                 """
                 INSERT INTO operations (
                     id, kind, method, target_path, request_fingerprint, idempotency_key,
-                    state, stage, operation_version, created_at, updated_at
-                ) VALUES (?, 'refinement', 'POST', ?, ?, ?, 'queued', 'queued', 1, ?, ?)
+                    session_id, state, stage, operation_version, created_at, updated_at
+                ) VALUES (?, 'refinement', 'POST', ?, ?, ?, ?, 'queued', 'queued', 1, ?, ?)
                 """,
-                (operation_id, target_path, fingerprint, key, now, now),
+                (operation_id, target_path, fingerprint, key, session_id, now, now),
             )
             return StoredResponse(202, {
                 "operation_id": operation_id,
@@ -539,7 +634,13 @@ class SQLiteStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
-                    "SELECT state, cancellation_requested FROM operations WHERE id = ?",
+                    """
+                    SELECT o.state, o.cancellation_requested, o.session_id,
+                           s.deletion_state
+                    FROM operations o
+                    LEFT JOIN sessions s ON s.id = o.session_id
+                    WHERE o.id = ?
+                    """,
                     (operation_id,),
                 ).fetchone()
                 if row is None:
@@ -547,16 +648,27 @@ class SQLiteStore:
                 if row["state"] != "queued":
                     connection.commit()
                     return False
-                if row["cancellation_requested"]:
+                session_deleting = (
+                    row["session_id"] is not None
+                    and row["deletion_state"] != "active"
+                )
+                if row["cancellation_requested"] or session_deleting:
+                    error_code = "session_deleting" if session_deleting else "operation_cancelled"
+                    error_message = (
+                        "The session was marked for deletion before provider handoff."
+                        if session_deleting
+                        else "The operation was cancelled before provider handoff."
+                    )
                     connection.execute(
                         """
                         UPDATE operations
                         SET state = 'cancelled', stage = 'cancelled_before_handoff',
                             provider_handoff_started = 0, operation_version = operation_version + 1,
+                            cancellation_requested = 1, error_code = ?, error_message = ?,
                             updated_at = ?
                         WHERE id = ?
                         """,
-                        (now, operation_id),
+                        (error_code, error_message, now, operation_id),
                     )
                     connection.commit()
                     return False
@@ -682,6 +794,8 @@ class SQLiteStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+        if "session_id" in row.keys() and row["session_id"] is not None:
+            result["session_id"] = row["session_id"]
         for name in ("provider_request_id", "result_resource_id", "error_code", "error_message"):
             if row[name] is not None:
                 result[name] = row[name]
@@ -773,6 +887,8 @@ class SQLiteStore:
                 raise SessionNotFound
             if session["session_version"] != expected_session_version:
                 raise StaleSession
+            if session["deletion_state"] != "active":
+                raise SessionDeleting
             revision = connection.execute(
                 """
                 SELECT approval_state FROM brief_revisions
@@ -790,8 +906,8 @@ class SQLiteStore:
                 """
                 INSERT INTO operations (
                     id, kind, method, target_path, request_fingerprint, idempotency_key,
-                    state, stage, operation_version, created_at, updated_at
-                ) VALUES (?, 'provider_request', ?, ?, ?, ?, 'queued', 'queued', 1, ?, ?)
+                    session_id, state, stage, operation_version, created_at, updated_at
+                ) VALUES (?, 'provider_request', ?, ?, ?, ?, ?, 'queued', 'queued', 1, ?, ?)
                 """,
                 (
                     operation_id,
@@ -799,6 +915,7 @@ class SQLiteStore:
                     target_path,
                     fingerprint,
                     key,
+                    session_id,
                     now,
                     now,
                 ),
@@ -860,7 +977,8 @@ class SQLiteStore:
         def mutation(connection: sqlite3.Connection) -> StoredResponse:
             candidate = connection.execute(
                 """
-                SELECT c.*, g.brief_revision, g.session_id, s.session_version
+                SELECT c.*, g.brief_revision, g.session_id, s.session_version,
+                       s.deletion_state
                 FROM candidates c
                 JOIN generations g ON g.id = c.generation_id
                 JOIN sessions s ON s.id = g.session_id
@@ -872,7 +990,15 @@ class SQLiteStore:
                 raise CandidateNotReady
             if candidate["session_version"] != expected_session_version:
                 raise StaleSession
+            if candidate["deletion_state"] != "active":
+                raise SessionDeleting
             if candidate["raw_artifact_id"] is None:
+                raise CandidateNotReady
+            artifact = connection.execute(
+                "SELECT availability_state FROM artifacts WHERE id = ?",
+                (candidate["raw_artifact_id"],),
+            ).fetchone()
+            if artifact is None or artifact["availability_state"] != "available":
                 raise CandidateNotReady
             active_run = connection.execute(
                 """
@@ -1117,6 +1243,8 @@ class SQLiteStore:
             "created_at": run["created_at"],
             "updated_at": run["updated_at"],
         }
+        if run["cancel_requested"]:
+            snapshot["cancellation_requested"] = True
         if report is not None:
             snapshot["report"] = report
         for name in ("error_code", "error_message"):
@@ -1150,9 +1278,10 @@ class SQLiteStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT c.*, g.session_id, g.brief_revision
+                SELECT c.*, g.session_id, g.brief_revision, s.deletion_state
                 FROM candidates c
                 JOIN generations g ON g.id = c.generation_id
+                JOIN sessions s ON s.id = g.session_id
                 WHERE c.id = ?
                 """,
                 (candidate_id,),
@@ -1262,6 +1391,8 @@ class SQLiteStore:
                 ).fetchone()
                 if session is None:
                     raise SessionNotFound
+                if session["deletion_state"] != "active":
+                    raise SessionDeleting
                 if (
                     session["session_version"] != expected_session_version
                     or session["current_revision"] != expected_revision
@@ -1325,15 +1456,18 @@ class SQLiteStore:
             try:
                 candidate = connection.execute(
                     """
-                    SELECT c.*, g.session_id, g.brief_revision
+                    SELECT c.*, g.session_id, g.brief_revision, s.deletion_state
                     FROM candidates c
                     JOIN generations g ON g.id = c.generation_id
+                    JOIN sessions s ON s.id = g.session_id
                     WHERE c.id = ?
                     """,
                     (candidate_id,),
                 ).fetchone()
                 if candidate is None:
                     raise CandidateNotReady
+                if candidate["deletion_state"] != "active":
+                    raise SessionDeleting
                 if candidate["state"] != "pending":
                     raise GenerationStateConflict
                 now = _timestamp(_utc_now())
@@ -1446,9 +1580,11 @@ class SQLiteStore:
             try:
                 run = connection.execute(
                     """
-                    SELECT r.state, r.candidate_id, g.session_id
+                    SELECT r.state, r.cancel_requested, r.candidate_id, g.session_id,
+                           s.deletion_state
                     FROM processing_runs r
                     JOIN generations g ON g.id = r.generation_id
+                    JOIN sessions s ON s.id = g.session_id
                     WHERE r.id = ?
                     """,
                     (run_id,),
@@ -1459,6 +1595,29 @@ class SQLiteStore:
                     connection.commit()
                     return False
                 now = _timestamp(_utc_now())
+                if run["cancel_requested"] or run["deletion_state"] != "active":
+                    connection.execute(
+                        """
+                        UPDATE processing_runs
+                        SET state = 'cancelled', stage = 'cancelled_for_deletion',
+                            error_code = 'session_deleting',
+                            error_message = 'The session is being deleted.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, run_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE candidates
+                        SET state = 'cancelled', error_code = 'session_deleting',
+                            error_message = 'The session is being deleted.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, run["candidate_id"]),
+                    )
+                    self._bump_session_version(connection, run["session_id"], now)
+                    connection.commit()
+                    return False
                 connection.execute(
                     """
                     UPDATE processing_runs
@@ -1483,15 +1642,16 @@ class SQLiteStore:
         run_id: str,
         artifacts: list[dict[str, object]],
         report: dict[str, object],
-    ) -> None:
+    ) -> bool:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 run = connection.execute(
                     """
-                    SELECT r.*, g.session_id
+                    SELECT r.*, g.session_id, s.deletion_state
                     FROM processing_runs r
                     JOIN generations g ON g.id = r.generation_id
+                    JOIN sessions s ON s.id = g.session_id
                     WHERE r.id = ?
                     """,
                     (run_id,),
@@ -1501,6 +1661,29 @@ class SQLiteStore:
                 if run["state"] != "processing":
                     raise GenerationStateConflict
                 now = _timestamp(_utc_now())
+                if run["cancel_requested"] or run["deletion_state"] != "active":
+                    connection.execute(
+                        """
+                        UPDATE processing_runs
+                        SET state = 'cancelled', stage = 'cancelled_for_deletion',
+                            error_code = 'session_deleting',
+                            error_message = 'The session is being deleted.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, run_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE candidates
+                        SET state = 'cancelled', error_code = 'session_deleting',
+                            error_message = 'The session is being deleted.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, run["candidate_id"]),
+                    )
+                    self._bump_session_version(connection, run["session_id"], now)
+                    connection.commit()
+                    return False
                 for artifact in artifacts:
                     self._insert_artifact(connection, {
                         **artifact,
@@ -1528,6 +1711,7 @@ class SQLiteStore:
                 )
                 self._bump_session_version(connection, run["session_id"], now)
                 connection.commit()
+                return True
             except Exception:
                 connection.rollback()
                 raise
@@ -1543,9 +1727,11 @@ class SQLiteStore:
             try:
                 run = connection.execute(
                     """
-                    SELECT r.state, r.candidate_id, g.session_id
+                    SELECT r.state, r.cancel_requested, r.candidate_id, g.session_id,
+                           s.deletion_state
                     FROM processing_runs r
                     JOIN generations g ON g.id = r.generation_id
+                    JOIN sessions s ON s.id = g.session_id
                     WHERE r.id = ?
                     """,
                     (run_id,),
@@ -1555,6 +1741,29 @@ class SQLiteStore:
                 if run["state"] not in {"queued", "processing"}:
                     raise GenerationStateConflict
                 now = _timestamp(_utc_now())
+                if run["cancel_requested"] or run["deletion_state"] != "active":
+                    connection.execute(
+                        """
+                        UPDATE processing_runs
+                        SET state = 'cancelled', stage = 'cancelled_for_deletion',
+                            error_code = 'session_deleting',
+                            error_message = 'The session is being deleted.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, run_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE candidates
+                        SET state = 'cancelled', error_code = 'session_deleting',
+                            error_message = 'The session is being deleted.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, run["candidate_id"]),
+                    )
+                    self._bump_session_version(connection, run["session_id"], now)
+                    connection.commit()
+                    return
                 connection.execute(
                     """
                     UPDATE processing_runs
@@ -1591,11 +1800,20 @@ class SQLiteStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 generation = connection.execute(
-                    "SELECT session_id FROM generations WHERE id = ?",
+                    """
+                    SELECT g.session_id, s.deletion_state
+                    FROM generations g
+                    JOIN sessions s ON s.id = g.session_id
+                    WHERE g.id = ?
+                    """,
                     (generation_id,),
                 ).fetchone()
                 if generation is None:
                     raise GenerationStateConflict
+                if state == "completed" and generation["deletion_state"] != "active":
+                    state = "cancelled"
+                    error_code = "session_deleting"
+                    error_message = "The session was marked for deletion before processing completed."
                 now = _timestamp(_utc_now())
                 connection.execute(
                     """
@@ -1639,6 +1857,8 @@ class SQLiteStore:
                         raise IdempotencyConflict
                     if existing["expires_at"] <= _timestamp(_utc_now()):
                         raise IdempotencyExpired
+                    if existing["response_status"] == 410:
+                        raise IdempotencyResourceDeleted
                     response = StoredResponse(
                         existing["response_status"],
                         json.loads(existing["response_json"]),
@@ -1694,7 +1914,7 @@ class SQLiteStore:
             result: dict[str, object] = {"status": "unknown", "uncertain": True}
         else:
             result = {
-                "status": "found",
+                "status": "deleted" if row["response_status"] == 410 else "found",
                 "method": row["method"],
                 "target_path": row["target_path"],
                 "request_fingerprint": row["request_fingerprint"],
@@ -1705,8 +1925,12 @@ class SQLiteStore:
             result["operation_id"] = row["operation_id"]
             operation = self.get_operation(row["operation_id"])
             if operation is None:
-                result["status"] = "unknown"
-                result["uncertain"] = True
+                deletion = self.get_deletion_operation(row["operation_id"])
+                if deletion is None:
+                    result["status"] = "unknown"
+                    result["uncertain"] = True
+                else:
+                    result["deletion_operation"] = deletion
             else:
                 result["operation"] = operation
         return result
@@ -1796,7 +2020,9 @@ class SQLiteStore:
         state = "approved" if approval_state == "approved" else (
             "brief_ready" if completed else "refining"
         )
-        return {
+        if session["deletion_state"] != "active":
+            state = "deleting"
+        snapshot: dict[str, object] = {
             "id": session["id"],
             "idea": session["idea"],
             "state": state,
@@ -1813,3 +2039,936 @@ class SQLiteStore:
                 else {"state": "unavailable", "reason": "not_generated"},
             },
         }
+        if session["deletion_operation_id"] is not None:
+            snapshot["deletion_operation_id"] = session["deletion_operation_id"]
+        return snapshot
+
+    def reserve_session_deletion(
+        self,
+        key: str,
+        target_path: str,
+        fingerprint: str,
+        session_id: str,
+        expected_session_version: int,
+    ) -> tuple[StoredResponse, bool]:
+        deletion_id = f"del_{uuid.uuid4().hex}"
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            session = connection.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,),
+            ).fetchone()
+            now = _timestamp(_utc_now())
+            if session is None:
+                tombstone = connection.execute(
+                    "SELECT 1 FROM deleted_resources WHERE kind = 'session' AND resource_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if tombstone is None:
+                    raise SessionNotFound
+                existing = connection.execute(
+                    """
+                    SELECT * FROM deletion_operations
+                    WHERE kind = 'session' AND session_id = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+                if existing is not None:
+                    return StoredResponse(202, self._deletion_snapshot(existing), existing["id"])
+                connection.execute(
+                    """
+                    INSERT INTO deletion_operations (
+                        id, kind, session_id, state, stage, created_at, updated_at
+                    ) VALUES (?, 'session', ?, 'succeeded', 'already_deleted', ?, ?)
+                    """,
+                    (deletion_id, session_id, now, now),
+                )
+                row = connection.execute(
+                    "SELECT * FROM deletion_operations WHERE id = ?", (deletion_id,),
+                ).fetchone()
+                return StoredResponse(202, self._deletion_snapshot(row), deletion_id)
+
+            if session["session_version"] != expected_session_version:
+                raise StaleSession
+            if session["deletion_state"] == "active":
+                connection.execute(
+                    """
+                    INSERT INTO deletion_operations (
+                        id, kind, session_id, state, stage, created_at, updated_at
+                    ) VALUES (?, 'session', ?, 'queued', 'queued', ?, ?)
+                    """,
+                    (deletion_id, session_id, now, now),
+                )
+                connection.execute(
+                    """
+                    UPDATE sessions
+                    SET deletion_state = 'requested', deletion_operation_id = ?,
+                        session_version = session_version + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (deletion_id, now, session_id),
+                )
+                current_id = deletion_id
+            else:
+                current_id = session["deletion_operation_id"]
+                existing = connection.execute(
+                    "SELECT * FROM deletion_operations WHERE id = ?",
+                    (current_id,),
+                ).fetchone() if current_id is not None else None
+                if existing is None:
+                    raise DeletionConflict
+                if existing["state"] == "failed":
+                    connection.execute(
+                        """
+                        UPDATE deletion_operations
+                        SET state = 'queued', stage = 'queued', blockers_json = '[]',
+                            error_code = NULL, error_message = NULL,
+                            operation_version = operation_version + 1, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, current_id),
+                    )
+            row = connection.execute(
+                "SELECT * FROM deletion_operations WHERE id = ?", (current_id,),
+            ).fetchone()
+            return StoredResponse(202, self._deletion_snapshot(row), current_id)
+
+        return self.execute_idempotently(
+            key, "DELETE", target_path, fingerprint, mutation,
+        )
+
+    def reserve_artifact_deletion(
+        self,
+        key: str,
+        target_path: str,
+        fingerprint: str,
+        artifact_id: str,
+        expected_session_version: int,
+    ) -> tuple[StoredResponse, bool]:
+        deletion_id = f"del_{uuid.uuid4().hex}"
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            artifact = connection.execute(
+                """
+                SELECT a.*, s.session_version, s.deletion_state
+                FROM artifacts a
+                JOIN sessions s ON s.id = a.session_id
+                WHERE a.id = ?
+                """,
+                (artifact_id,),
+            ).fetchone()
+            now = _timestamp(_utc_now())
+            if artifact is None:
+                tombstone = connection.execute(
+                    "SELECT 1 FROM deleted_resources WHERE kind = 'artifact' AND resource_id = ?",
+                    (artifact_id,),
+                ).fetchone()
+                if tombstone is None:
+                    raise ArtifactNotFound
+                existing = connection.execute(
+                    """
+                    SELECT * FROM deletion_operations
+                    WHERE kind = 'artifact' AND artifact_id = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (artifact_id,),
+                ).fetchone()
+                if existing is not None:
+                    return StoredResponse(202, self._deletion_snapshot(existing), existing["id"])
+                connection.execute(
+                    """
+                    INSERT INTO deletion_operations (
+                        id, kind, artifact_id, state, stage, created_at, updated_at
+                    ) VALUES (?, 'artifact', ?, 'succeeded', 'already_deleted', ?, ?)
+                    """,
+                    (deletion_id, artifact_id, now, now),
+                )
+                row = connection.execute(
+                    "SELECT * FROM deletion_operations WHERE id = ?", (deletion_id,),
+                ).fetchone()
+                return StoredResponse(202, self._deletion_snapshot(row), deletion_id)
+            if artifact["session_version"] != expected_session_version:
+                raise StaleSession
+            if artifact["deletion_state"] != "active":
+                raise DeletionConflict
+            if artifact["availability_state"] == "deleted":
+                existing = connection.execute(
+                    """
+                    SELECT * FROM deletion_operations
+                    WHERE kind = 'artifact' AND artifact_id = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (artifact_id,),
+                ).fetchone()
+                if existing is not None:
+                    return StoredResponse(202, self._deletion_snapshot(existing), existing["id"])
+                raise DeletionConflict
+
+            existing = connection.execute(
+                """
+                SELECT * FROM deletion_operations
+                WHERE kind = 'artifact' AND artifact_id = ?
+                  AND state IN ('queued', 'waiting', 'blocked', 'running')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (artifact_id,),
+            ).fetchone()
+            if existing is not None:
+                current_id = existing["id"]
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO deletion_operations (
+                        id, kind, session_id, artifact_id, state, stage, created_at, updated_at
+                    ) VALUES (?, 'artifact', ?, ?, 'queued', 'queued', ?, ?)
+                    """,
+                    (deletion_id, artifact["session_id"], artifact_id, now, now),
+                )
+                connection.execute(
+                    "UPDATE artifacts SET availability_state = 'deleting' WHERE id = ?",
+                    (artifact_id,),
+                )
+                self._bump_session_version(connection, artifact["session_id"], now)
+                current_id = deletion_id
+            row = connection.execute(
+                "SELECT * FROM deletion_operations WHERE id = ?", (current_id,),
+            ).fetchone()
+            return StoredResponse(202, self._deletion_snapshot(row), current_id)
+
+        return self.execute_idempotently(
+            key, "DELETE", target_path, fingerprint, mutation,
+        )
+
+    @staticmethod
+    def _deletion_snapshot(row: sqlite3.Row) -> dict[str, object]:
+        snapshot: dict[str, object] = {
+            "id": row["id"],
+            "kind": row["kind"],
+            "state": row["state"],
+            "stage": row["stage"],
+            "blockers": json.loads(row["blockers_json"]),
+            "operation_version": row["operation_version"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if row["session_id"] is not None:
+            snapshot["session_id"] = row["session_id"]
+        if row["artifact_id"] is not None:
+            snapshot["artifact_id"] = row["artifact_id"]
+        for name in ("error_code", "error_message"):
+            if row[name] is not None:
+                snapshot[name] = row[name]
+        return snapshot
+
+    def get_deletion_operation(self, deletion_id: str) -> dict[str, object] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM deletion_operations WHERE id = ?", (deletion_id,),
+            ).fetchone()
+        return None if row is None else self._deletion_snapshot(row)
+
+    def is_deleted_resource(self, kind: str, resource_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM deleted_resources WHERE kind = ? AND resource_id = ?",
+                (kind, resource_id),
+            ).fetchone()
+        return row is not None
+
+    def list_pending_deletions(
+        self,
+        session_id: str | None = None,
+    ) -> list[str]:
+        query = """
+            SELECT id FROM deletion_operations
+            WHERE state IN ('queued', 'waiting', 'running')
+        """
+        parameters: tuple[object, ...] = ()
+        if session_id is not None:
+            query += " AND session_id = ?"
+            parameters = (session_id,)
+        query += " ORDER BY created_at, id"
+        with self._connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [row["id"] for row in rows]
+
+    def prepare_deletion(self, deletion_id: str) -> dict[str, object]:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                deletion = connection.execute(
+                    "SELECT * FROM deletion_operations WHERE id = ?", (deletion_id,),
+                ).fetchone()
+                if deletion is None:
+                    raise OperationNotFound
+                if deletion["state"] == "succeeded":
+                    connection.commit()
+                    return {"ready": False, "state": "succeeded"}
+                if deletion["kind"] == "artifact":
+                    artifact = connection.execute(
+                        "SELECT * FROM artifacts WHERE id = ?", (deletion["artifact_id"],),
+                    ).fetchone()
+                    if artifact is None or artifact["availability_state"] == "deleted":
+                        self._mark_deletion_succeeded(connection, deletion_id, now, "already_deleted")
+                        connection.commit()
+                        return {"ready": False, "state": "succeeded"}
+                    active = connection.execute(
+                        """
+                        SELECT id FROM processing_runs
+                        WHERE candidate_id = ? AND state IN ('queued', 'processing')
+                        """,
+                        (artifact["candidate_id"],),
+                    ).fetchall()
+                    if active:
+                        blockers = [{"kind": "processing_run", "id": row["id"]} for row in active]
+                        self._set_deletion_state(
+                            connection, deletion_id, "waiting", "waiting_for_processing",
+                            blockers, None, None, now,
+                        )
+                        connection.commit()
+                        return {"ready": False, "state": "waiting"}
+                    self._set_deletion_state(
+                        connection, deletion_id, "running", "deleting_artifact",
+                        [], None, None, now,
+                    )
+                    connection.commit()
+                    return {
+                        "ready": True,
+                        "kind": "artifact",
+                        "artifact_ids": [artifact["id"]],
+                        "relative_paths": [artifact["relative_path"]],
+                    }
+
+                session_id = deletion["session_id"]
+                session = connection.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,),
+                ).fetchone()
+                if session is None:
+                    self._mark_deletion_succeeded(connection, deletion_id, now, "already_deleted")
+                    connection.commit()
+                    return {"ready": False, "state": "succeeded"}
+
+                operations = connection.execute(
+                    """
+                    SELECT * FROM operations
+                    WHERE (session_id = ? OR target_path IN (?, ?))
+                      AND kind IN ('provider_request', 'refinement')
+                      AND state IN ('queued', 'running', 'outcome_unknown')
+                    """,
+                    (
+                        session_id,
+                        f"/api/v1/sessions/{session_id}/generations",
+                        f"/api/v1/sessions/{session_id}/refinement",
+                    ),
+                ).fetchall()
+                provider_blockers: list[dict[str, object]] = []
+                waiting_blockers: list[dict[str, object]] = []
+                for operation in operations:
+                    if operation["state"] == "queued":
+                        connection.execute(
+                            """
+                            UPDATE operations
+                            SET state = 'cancelled', stage = 'cancelled_for_deletion',
+                                cancellation_requested = 1, operation_version = operation_version + 1,
+                                error_code = 'session_deleting',
+                                error_message = 'The session was deleted before provider handoff.',
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (now, operation["id"]),
+                        )
+                        connection.execute(
+                            """
+                            UPDATE generations
+                            SET state = 'cancelled', error_code = 'session_deleting',
+                                error_message = 'The session is being deleted.', updated_at = ?
+                            WHERE operation_id = ? AND state IN ('generating', 'processing')
+                            """,
+                            (now, operation["id"]),
+                        )
+                        connection.execute(
+                            """
+                            UPDATE candidates
+                            SET state = 'cancelled', error_code = 'session_deleting',
+                                error_message = 'The session is being deleted.', updated_at = ?
+                            WHERE generation_id IN (
+                                SELECT id FROM generations WHERE operation_id = ?
+                            ) AND state = 'pending'
+                            """,
+                            (now, operation["id"]),
+                        )
+                    elif operation["state"] == "outcome_unknown":
+                        provider_blockers.append({
+                            "kind": "provider_operation",
+                            "id": operation["id"],
+                            "state": "outcome_unknown",
+                        })
+                    else:
+                        connection.execute(
+                            """
+                            UPDATE operations
+                            SET cancellation_requested = 1,
+                                operation_version = operation_version + 1, updated_at = ?
+                            WHERE id = ? AND cancellation_requested = 0
+                            """,
+                            (now, operation["id"]),
+                        )
+                        waiting_blockers.append({
+                            "kind": "provider_operation",
+                            "id": operation["id"],
+                            "state": "running",
+                        })
+
+                active_runs = connection.execute(
+                    """
+                    SELECT r.id, r.state FROM processing_runs r
+                    JOIN generations g ON g.id = r.generation_id
+                    WHERE g.session_id = ? AND r.state IN ('queued', 'processing')
+                    """,
+                    (session_id,),
+                ).fetchall()
+                for run in active_runs:
+                    if run["state"] == "queued":
+                        connection.execute(
+                            """
+                            UPDATE processing_runs
+                            SET state = 'cancelled', stage = 'cancelled_for_deletion',
+                                error_code = 'session_deleting',
+                                error_message = 'The session is being deleted.', updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (now, run["id"]),
+                        )
+                        connection.execute(
+                            """
+                            UPDATE candidates SET state = 'cancelled',
+                                error_code = 'session_deleting',
+                                error_message = 'The session is being deleted.', updated_at = ?
+                            WHERE id = (SELECT candidate_id FROM processing_runs WHERE id = ?)
+                            """,
+                            (now, run["id"]),
+                        )
+                    else:
+                        connection.execute(
+                            """
+                            UPDATE processing_runs SET cancel_requested = 1, updated_at = ?
+                            WHERE id = ? AND cancel_requested = 0
+                            """,
+                            (now, run["id"]),
+                        )
+                        waiting_blockers.append({"kind": "processing_run", "id": run["id"], "state": "processing"})
+
+                if provider_blockers:
+                    self._set_deletion_state(
+                        connection, deletion_id, "blocked", "provider_outcome_unknown",
+                        provider_blockers, "provider_outcome_unknown",
+                        "Deletion is blocked until every uncertain provider outcome is resolved.",
+                        now,
+                    )
+                    connection.commit()
+                    return {"ready": False, "state": "blocked"}
+                if waiting_blockers:
+                    self._set_deletion_state(
+                        connection, deletion_id, "waiting", "waiting_for_active_work",
+                        waiting_blockers, None, None, now,
+                    )
+                    connection.commit()
+                    return {"ready": False, "state": "waiting"}
+
+                artifacts = connection.execute(
+                    "SELECT id, relative_path FROM artifacts WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
+                self._set_deletion_state(
+                    connection, deletion_id, "running", "deleting_session_artifacts",
+                    [], None, None, now,
+                )
+                connection.commit()
+                return {
+                    "ready": True,
+                    "kind": "session",
+                    "session_id": session_id,
+                    "artifact_ids": [row["id"] for row in artifacts],
+                    "relative_paths": [row["relative_path"] for row in artifacts],
+                }
+            except Exception:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _set_deletion_state(
+        connection: sqlite3.Connection,
+        deletion_id: str,
+        state: str,
+        stage: str,
+        blockers: list[dict[str, object]],
+        error_code: str | None,
+        error_message: str | None,
+        now: str,
+    ) -> None:
+        connection.execute(
+            """
+            UPDATE deletion_operations
+            SET state = ?, stage = ?, blockers_json = ?, error_code = ?,
+                error_message = ?, operation_version = operation_version + 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (state, stage, canonical_json(blockers), error_code, error_message, now, deletion_id),
+        )
+
+    @staticmethod
+    def _mark_deletion_succeeded(
+        connection: sqlite3.Connection,
+        deletion_id: str,
+        now: str,
+        stage: str,
+    ) -> None:
+        connection.execute(
+            """
+            UPDATE deletion_operations
+            SET state = 'succeeded', stage = ?, blockers_json = '[]',
+                error_code = NULL, error_message = NULL,
+                operation_version = operation_version + 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (stage, now, deletion_id),
+        )
+
+    def artifact_paths_are_referenced(
+        self,
+        relative_paths: list[str],
+        excluded_artifact_ids: list[str],
+    ) -> set[str]:
+        if not relative_paths:
+            return set()
+        placeholders = ",".join("?" for _ in excluded_artifact_ids)
+        excluded = f" AND id NOT IN ({placeholders})" if excluded_artifact_ids else ""
+        query = f"""
+            SELECT DISTINCT relative_path FROM artifacts
+            WHERE relative_path IN ({",".join("?" for _ in relative_paths)}){excluded}
+        """
+        parameters: tuple[object, ...] = tuple(relative_paths) + tuple(excluded_artifact_ids)
+        with self._connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return {row["relative_path"] for row in rows}
+
+    def fail_deletion(self, deletion_id: str, error_code: str, error_message: str) -> None:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                deletion = connection.execute(
+                    "SELECT kind, artifact_id FROM deletion_operations WHERE id = ?",
+                    (deletion_id,),
+                ).fetchone()
+                if deletion is None:
+                    raise OperationNotFound
+                self._set_deletion_state(
+                    connection, deletion_id, "failed", "failed", [],
+                    error_code, error_message, now,
+                )
+                if deletion["kind"] == "artifact":
+                    connection.execute(
+                        """
+                        UPDATE artifacts SET availability_state = 'available'
+                        WHERE id = ? AND availability_state = 'deleting'
+                        """,
+                        (deletion["artifact_id"],),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def finalize_deletion(
+        self,
+        deletion_id: str,
+        artifact_ids: list[str],
+    ) -> None:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                deletion = connection.execute(
+                    "SELECT * FROM deletion_operations WHERE id = ?", (deletion_id,),
+                ).fetchone()
+                if deletion is None:
+                    raise OperationNotFound
+                if deletion["kind"] == "artifact":
+                    artifact = connection.execute(
+                        "SELECT session_id FROM artifacts WHERE id = ?",
+                        (deletion["artifact_id"],),
+                    ).fetchone()
+                    if artifact is not None:
+                        connection.execute(
+                            "UPDATE candidates SET raw_artifact_id = NULL WHERE raw_artifact_id = ?",
+                            (deletion["artifact_id"],),
+                        )
+                        connection.execute(
+                            "DELETE FROM artifacts WHERE id = ?",
+                            (deletion["artifact_id"],),
+                        )
+                        connection.execute(
+                            """
+                            INSERT OR REPLACE INTO deleted_resources
+                                (kind, resource_id, deletion_operation_id, deleted_at)
+                            VALUES ('artifact', ?, ?, ?)
+                            """,
+                            (deletion["artifact_id"], deletion_id, now),
+                        )
+                        connection.execute(
+                            """
+                            UPDATE idempotency_records
+                            SET response_status = 410, response_json = '{}'
+                            WHERE instr(response_json, ?) > 0
+                              AND target_path != ?
+                            """,
+                            (
+                                deletion["artifact_id"],
+                                f"/api/v1/artifacts/{deletion['artifact_id']}",
+                            ),
+                        )
+                        self._bump_session_version(connection, artifact["session_id"], now)
+                    self._mark_deletion_succeeded(connection, deletion_id, now, "deleted")
+                    connection.commit()
+                    return
+
+                session_id = deletion["session_id"]
+                session = connection.execute(
+                    "SELECT deletion_state FROM sessions WHERE id = ?", (session_id,),
+                ).fetchone()
+                if session is None:
+                    self._mark_deletion_succeeded(connection, deletion_id, now, "already_deleted")
+                    connection.commit()
+                    return
+                unresolved = connection.execute(
+                    """
+                    SELECT id, state FROM operations
+                    WHERE (session_id = ? OR target_path IN (?, ?))
+                      AND kind IN ('provider_request', 'refinement')
+                      AND state IN ('queued', 'running', 'outcome_unknown')
+                    """,
+                    (
+                        session_id,
+                        f"/api/v1/sessions/{session_id}/generations",
+                        f"/api/v1/sessions/{session_id}/refinement",
+                    ),
+                ).fetchall()
+                active_runs = connection.execute(
+                    """
+                    SELECT r.id FROM processing_runs r
+                    JOIN generations g ON g.id = r.generation_id
+                    WHERE g.session_id = ? AND r.state IN ('queued', 'processing')
+                    """,
+                    (session_id,),
+                ).fetchall()
+                if unresolved or active_runs or session["deletion_state"] != "requested":
+                    connection.rollback()
+                    return self.prepare_deletion(deletion_id)
+                children = {
+                    "session": [session_id],
+                    "artifact": artifact_ids,
+                    "generation": [],
+                    "candidate": [],
+                    "processing_run": [],
+                }
+                generations = connection.execute(
+                    "SELECT id FROM generations WHERE session_id = ?", (session_id,),
+                ).fetchall()
+                children["generation"] = [row["id"] for row in generations]
+                candidates = connection.execute(
+                    """
+                    SELECT c.id FROM candidates c
+                    JOIN generations g ON g.id = c.generation_id
+                    WHERE g.session_id = ?
+                    """,
+                    (session_id,),
+                ).fetchall()
+                children["candidate"] = [row["id"] for row in candidates]
+                runs = connection.execute(
+                    """
+                    SELECT r.id FROM processing_runs r
+                    JOIN generations g ON g.id = r.generation_id
+                    WHERE g.session_id = ?
+                    """,
+                    (session_id,),
+                ).fetchall()
+                children["processing_run"] = [row["id"] for row in runs]
+                connection.execute(
+                    """
+                    UPDATE idempotency_records
+                    SET response_status = 410, response_json = '{}'
+                    WHERE (
+                        instr(response_json, ?) > 0
+                        OR instr(target_path, ?) > 0
+                        OR operation_id IN (
+                            SELECT id FROM operations WHERE session_id = ?
+                        )
+                    ) AND target_path != ?
+                    """,
+                    (
+                        session_id,
+                        session_id,
+                        session_id,
+                        f"/api/v1/sessions/{session_id}",
+                    ),
+                )
+                connection.executemany(
+                    """
+                    INSERT OR REPLACE INTO deleted_resources
+                        (kind, resource_id, deletion_operation_id, deleted_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [
+                        (kind, resource_id, deletion_id, now)
+                        for kind, resource_ids in children.items()
+                        for resource_id in resource_ids
+                    ],
+                )
+                connection.execute(
+                    """
+                    DELETE FROM artifacts WHERE session_id = ?
+                    """,
+                    (session_id,),
+                )
+                connection.execute(
+                    """
+                    DELETE FROM processing_runs WHERE generation_id IN (
+                        SELECT id FROM generations WHERE session_id = ?
+                    )
+                    """,
+                    (session_id,),
+                )
+                connection.execute(
+                    """
+                    DELETE FROM candidates WHERE generation_id IN (
+                        SELECT id FROM generations WHERE session_id = ?
+                    )
+                    """,
+                    (session_id,),
+                )
+                connection.execute("DELETE FROM generations WHERE session_id = ?", (session_id,))
+                connection.execute("DELETE FROM brief_revisions WHERE session_id = ?", (session_id,))
+                connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                self._mark_deletion_succeeded(connection, deletion_id, now, "deleted")
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def resolve_unknown_operation(
+        self,
+        connection: sqlite3.Connection,
+        operation_id: str,
+        expected_version: int,
+        outcome: str,
+    ) -> dict[str, object]:
+        operation = connection.execute(
+            "SELECT * FROM operations WHERE id = ?", (operation_id,),
+        ).fetchone()
+        if operation is None:
+            raise OperationNotFound
+        if operation["operation_version"] != expected_version:
+            raise StaleOperation
+        if operation["state"] != "outcome_unknown":
+            raise ProviderOutcomeNotUnknown
+        if outcome not in {"completed", "not_executed"}:
+            raise ValueError("Invalid provider outcome resolution.")
+        now = _timestamp(_utc_now())
+        state = "failed" if outcome == "completed" else "cancelled"
+        stage = "provider_completed_result_unavailable" if outcome == "completed" else "provider_confirmed_not_executed"
+        error_code = "provider_result_unavailable" if outcome == "completed" else "provider_not_executed"
+        error_message = (
+            "The provider confirmed completion, but the result was not recoverable."
+            if outcome == "completed"
+            else "The provider confirmed that the request was not executed."
+        )
+        connection.execute(
+            """
+            UPDATE operations
+            SET state = ?, stage = ?, error_code = ?, error_message = ?,
+                operation_version = operation_version + 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (state, stage, error_code, error_message, now, operation_id),
+        )
+        generation = connection.execute(
+            "SELECT id, session_id FROM generations WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()
+        if generation is not None:
+            generation_state = "failed" if outcome == "completed" else "cancelled"
+            connection.execute(
+                """
+                UPDATE generations SET state = ?, error_code = ?, error_message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (generation_state, error_code, error_message, now, generation["id"]),
+            )
+            terminal_candidate_state = "failed" if outcome == "completed" else "cancelled"
+            connection.execute(
+                """
+                UPDATE candidates SET state = ?, error_code = ?, error_message = ?, updated_at = ?
+                WHERE generation_id = ? AND state = 'pending'
+                """,
+                (terminal_candidate_state, error_code, error_message, now, generation["id"]),
+            )
+            self._bump_session_version(connection, generation["session_id"], now)
+        connection.execute(
+            """
+            UPDATE deletion_operations
+            SET state = 'queued', stage = 'provider_outcome_resolved',
+                blockers_json = '[]', error_code = NULL, error_message = NULL,
+                operation_version = operation_version + 1, updated_at = ?
+            WHERE state = 'blocked' AND blockers_json LIKE ?
+            """,
+            (now, f'%"{operation_id}"%'),
+        )
+        return self._operation_snapshot(
+            connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone(),
+        )
+
+    def schedule_retention_deletions(self, retention: timedelta = timedelta(days=30)) -> list[str]:
+        cutoff = _timestamp(_utc_now() - retention)
+        now = _timestamp(_utc_now())
+        scheduled: list[str] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                expired_sessions = connection.execute(
+                    """
+                    SELECT s.id FROM sessions s
+                    WHERE s.deletion_state = 'active' AND s.updated_at <= ?
+                      AND NOT EXISTS (
+                        SELECT 1 FROM operations o WHERE
+                          (o.session_id = s.id OR o.target_path IN (
+                            '/api/v1/sessions/' || s.id || '/generations',
+                            '/api/v1/sessions/' || s.id || '/refinement'
+                          )) AND o.kind IN ('provider_request', 'refinement')
+                          AND o.state IN ('queued', 'running', 'outcome_unknown')
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM processing_runs r
+                        JOIN generations g ON g.id = r.generation_id
+                        WHERE g.session_id = s.id AND r.state IN ('queued', 'processing')
+                      )
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                for session in expired_sessions:
+                    deletion_id = f"del_{uuid.uuid4().hex}"
+                    connection.execute(
+                        """
+                        INSERT INTO deletion_operations (
+                            id, kind, session_id, state, stage, created_at, updated_at
+                        ) VALUES (?, 'session', ?, 'queued', 'retention_expired', ?, ?)
+                        """,
+                        (deletion_id, session["id"], now, now),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE sessions SET deletion_state = 'requested',
+                            deletion_operation_id = ?, session_version = session_version + 1,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (deletion_id, now, session["id"]),
+                    )
+                    scheduled.append(deletion_id)
+
+                expired_artifacts = connection.execute(
+                    """
+                    SELECT a.id, a.session_id FROM artifacts a
+                    JOIN sessions s ON s.id = a.session_id
+                    WHERE a.created_at <= ? AND a.availability_state NOT IN ('deleted', 'deleting')
+                      AND s.deletion_state = 'active'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM operations o WHERE
+                          (o.session_id = s.id OR o.target_path IN (
+                            '/api/v1/sessions/' || s.id || '/generations',
+                            '/api/v1/sessions/' || s.id || '/refinement'
+                          )) AND o.kind IN ('provider_request', 'refinement')
+                          AND o.state IN ('queued', 'running', 'outcome_unknown')
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM processing_runs r
+                        JOIN generations g ON g.id = r.generation_id
+                        WHERE g.session_id = s.id AND r.state IN ('queued', 'processing')
+                      )
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                for artifact in expired_artifacts:
+                    deletion_id = f"del_{uuid.uuid4().hex}"
+                    connection.execute(
+                        """
+                        INSERT INTO deletion_operations (
+                            id, kind, session_id, artifact_id, state, stage, created_at, updated_at
+                        ) VALUES (?, 'artifact', ?, ?, 'queued', 'retention_expired', ?, ?)
+                        """,
+                        (deletion_id, artifact["session_id"], artifact["id"], now, now),
+                    )
+                    connection.execute(
+                        "UPDATE artifacts SET availability_state = 'deleting' WHERE id = ?",
+                        (artifact["id"],),
+                    )
+                    scheduled.append(deletion_id)
+
+                connection.execute(
+                    """
+                    UPDATE idempotency_records
+                    SET response_json = '{}', response_status = 410
+                    WHERE expires_at <= ? AND response_json != '{}'
+                      AND (operation_id IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM operations o WHERE o.id = operation_id
+                          AND o.state IN ('queued', 'running', 'outcome_unknown')
+                      ))
+                    """,
+                    (now,),
+                )
+                connection.execute(
+                    """
+                    DELETE FROM deleted_resources
+                    WHERE deleted_at <= ?
+                    """,
+                    (cutoff,),
+                )
+                connection.execute(
+                    """
+                    DELETE FROM operations
+                    WHERE state IN ('succeeded', 'failed', 'cancelled')
+                      AND updated_at <= ?
+                      AND id NOT IN (
+                        SELECT operation_id FROM idempotency_records WHERE expires_at > ?
+                          AND operation_id IS NOT NULL
+                      )
+                    """,
+                    (cutoff, now),
+                )
+                connection.execute(
+                    """
+                    DELETE FROM deletion_operations
+                    WHERE state IN ('succeeded', 'failed') AND updated_at <= ?
+                    """,
+                    (cutoff,),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return scheduled
+
+    def referenced_artifact_paths(self) -> set[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT relative_path FROM artifacts",
+            ).fetchall()
+        return {row["relative_path"] for row in rows}
+
+    def is_session_deleting(self, session_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT deletion_state FROM sessions WHERE id = ?", (session_id,),
+            ).fetchone()
+        return row is None or row["deletion_state"] != "active"

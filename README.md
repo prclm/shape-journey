@@ -116,7 +116,11 @@ brief revisions and idempotency records are stored in the persistent
 immutable brief revisions, explicit approvals, conditional updates,
 idempotency lookup, asynchronous refinement and image generation, automatic
 per-candidate processing, candidate reprocessing and artifact retrieval.
-Deletion is not implemented over HTTP; the existing CLI remains available.
+Explicit session/artifact deletion is asynchronous and recoverable. Stable
+sessions and artifacts are retained for 30 days by default; active or
+uncertain provider operations are not automatically deleted. Expired
+idempotency response bodies are redacted while minimal replay-prevention
+tombstones remain. The existing CLI remains available.
 The API service needs `LITELLM_BASE_URL`, `LITELLM_API_KEY`,
 `LITELLM_REFINEMENT_MODEL`, and `LITELLM_IMAGE_MODEL` from the Compose
 environment. Refinement can suggest an optional work title in the same chat

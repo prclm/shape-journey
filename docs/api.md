@@ -10,7 +10,10 @@ endpoints. It also provides asynchronous image-batch generation, independent
 local processing runs for received candidates, candidate reprocessing, and
 downloadable run artifacts. Refinement uses the existing chat-model call and
 may return an optional work title without an additional title-only request.
-Explicit session or artifact deletion is not exposed over HTTP yet.
+Session and artifact deletion, restart recovery for pending deletions, and
+30-day retention cleanup are also available.
+Deletion requests operate on one session or artifact at a time and do not
+accept a body.
 
 The existing CLI remains available and is not replaced by this API.
 
@@ -41,9 +44,12 @@ service; generated candidate images are stored in the persistent data volume.
 The named `shapejourney-data` volume contains the SQLite database at
 `/var/lib/shapejourney/api.sqlite3`. SQLite uses write-ahead logging and full
 synchronous commits. The volume must be backed up and retained to preserve
-sessions and idempotency records across container recreation. The current
-implementation stores artifacts in the same volume but does not yet define
-artifact deletion or retention.
+sessions, deletion state, and idempotency evidence across container
+recreation. Artifacts live in the same volume under `artifacts/`. Restore the
+database and artifact directory from the same backup point; a database-only
+restore can leave artifact references whose files are missing. On startup, the
+service resumes persisted local deletions and runs retention cleanup before
+accepting requests. While running, cleanup repeats every 24 hours.
 
 For local development, set `SHAPEJOURNEY_DATA_DIR` to a writable directory.
 Without it, the API stores its database under
@@ -55,11 +61,14 @@ Without it, the API stores its database under
 - JSON errors use `{"error":{"code":"...","message":"..."}}`.
 - Write requests require an `Idempotency-Key`.
 - Repeating the same method, target, key, and body replays the original status
-  and response.
+  and response while its resource is retained. If that resource is deleted,
+  sensitive response data is redacted and replay returns `410
+  idempotency_resource_deleted`.
 - Reusing a key for another target or body returns `409 idempotency_conflict`.
-- Idempotency records are retained for 30 days. After expiration, lookup
-  reports an unknown outcome and a repeated request is rejected. Records are
-  not currently purged automatically.
+- Full idempotency responses are retained for 30 days. After expiration,
+  lookup reports an unknown outcome and replay is rejected. A minimal key and
+  fingerprint tombstone is retained indefinitely so a forgotten key can never
+  silently start paid work again.
 - Session and brief-snapshot ETags use `"session-N"`.
 - HTTP request bodies are limited to 1 MiB.
 - Mutations require `If-Match`. A stale session or brief version returns
@@ -75,6 +84,11 @@ Without it, the API stores its database under
 - Candidate count is limited to three per generation. Processing defaults are
   threshold 128, minimum detail 1 mm, minimum cutout 1 mm, and
   `close_small_cutouts: false`.
+- Deletion writes require `If-Match` and `Idempotency-Key`. Session deletion
+  uses the session ETag; artifact deletion uses the current ETag of its owning
+  session. Deletion operation snapshots use `ETag: "deletion-N"`.
+- Stable sessions and artifacts expire after 30 days. Active and uncertain
+  provider operations are never removed by retention cleanup.
 
 ## Endpoints
 
@@ -245,10 +259,11 @@ Content-Type: application/json
 ```
 
 Lookup is read-only and never starts work. It returns `found` with the
-original target, fingerprint, status, and response; `not_found` when no
-record exists; or `unknown` with `uncertain: true` after the retention period.
+original target, fingerprint, status, and response; `deleted` when the resource
+was removed and the response body was redacted; `not_found` when no record
+exists; or `unknown` with `uncertain: true` after the retention period.
 When a request created an operation, lookup also returns its current operation
-snapshot. An expired record is not removed automatically, and replaying its key
+snapshot. An expired record's response body is redacted, and replaying its key
 is rejected rather than starting the request again.
 
 ### Read an operation
@@ -281,6 +296,34 @@ provide provider-specific cancellation. A stale ETag returns
 `412 precondition_failed`; repeating the same cancellation key replays the
 original response.
 
+### Resolve an uncertain provider outcome
+
+```http
+POST /api/v1/operations/{operation_id}/resolution
+If-Match: "operation-3"
+Idempotency-Key: resolve-...
+Content-Type: application/json
+```
+
+This endpoint is for a trusted operator who has independently reconciled the
+request with the configured provider. It accepts exactly one of:
+
+```json
+{"outcome":"completed"}
+```
+
+```json
+{"outcome":"not_executed"}
+```
+
+`completed` means provider execution is known, but if the result was not
+persisted Shape Journey marks the operation failed with
+`provider_result_unavailable`; it does not invent or re-fetch the result.
+`not_executed` marks it cancelled. This explicit resolution unblocks any
+session deletion waiting on that operation. It does not make another provider
+call. This endpoint has no separate authorization mechanism: only expose the
+API to trusted participants on the private Docker network.
+
 ### Provider operation durability
 
 The internal operation runner commits the idempotency record and `queued`
@@ -294,8 +337,8 @@ On service startup, queued operations that have not reached handoff become
 `cancelled`. Operations marked `running` become `outcome_unknown`, because the
 provider may have accepted them before the restart. Neither state is retried
 automatically. Expired idempotency records remain stored and lookup returns
-`unknown`; the current implementation has no record-purge or operation-delete
-path.
+`unknown`. Their response bodies are redacted after 30 days, but the minimal
+key/fingerprint tombstones remain so an expired key cannot be reused.
 
 ### Start a generation
 
@@ -398,6 +441,85 @@ candidate and run that created them. Artifact files are limited to 20 MiB.
 SVG responses are attachments with `X-Content-Type-Options: nosniff`; they are
 untrusted data and must still pass Open Plotter's existing SVG import checks.
 
+### Delete a session
+
+```http
+DELETE /api/v1/sessions/{session_id}
+If-Match: "session-8"
+Idempotency-Key: delete-session-...
+```
+
+The request returns `202 Accepted`, a deletion-operation snapshot, and a
+`Location: /api/v1/deletion-operations/{deletion_id}`. It immediately marks
+the session as deleting, so new refinements, brief changes, approvals,
+generations, and processing runs are rejected. Queued provider requests that
+have not been handed off are cancelled. Running provider requests receive a
+cancellation request but are not assumed stoppable; deletion waits for a
+terminal outcome. `outcome_unknown` blocks deletion and is listed in the
+operation's `blockers` until an operator resolves it through the endpoint
+above. Queued local runs are cancelled; active local work cooperatively
+stops publishing artifacts and deletion waits for it to return.
+
+After all blockers are gone, the service removes the session, brief revisions,
+generations, candidates, processing runs, and their artifact references.
+Artifact files shared with another live reference are not unlinked. Session
+and artifact resource IDs return `410` while their 30-day deletion tombstone
+is retained, then `404`. A local filesystem error leaves the operation in
+`failed`; retry with a new idempotency key. Operations interrupted while
+`running` resume after restart. Replaying the session-deletion key returns its
+original response. Keys for requests whose
+session data was deleted return `410 idempotency_resource_deleted`; their
+minimal key/fingerprint tombstones remain to prevent accidental recreation.
+
+### Delete one artifact
+
+```http
+DELETE /api/v1/artifacts/{artifact_id}
+If-Match: "session-8"
+Idempotency-Key: delete-artifact-...
+```
+
+This has the same `202`/`Location` response shape. Deletion waits for any
+active local run using that candidate's source image. It removes the file only
+when no other artifact row references the same stored path, removes the
+artifact metadata, and clears a candidate's raw-image reference when
+applicable. Downloading a deletion-pending artifact returns `409
+artifact_deleting`; after deletion it returns `410 artifact_deleted`.
+
+### Read a deletion operation
+
+```http
+GET /api/v1/deletion-operations/{deletion_id}
+```
+
+States are `queued`, `running`, `waiting`, `blocked`, `succeeded`, and
+`failed`. `waiting` includes active work that must finish; `blocked` lists
+provider operations whose outcome is unknown. Deletion work is durable and
+resumed after restart. The API never retries an uncertain provider call as
+part of deletion or recovery.
+
+## Retention and restore
+
+Every 24 hours and at service startup, Shape Journey starts deletion
+operations for sessions inactive for 30 days and artifacts older than 30 days
+whose session has no queued, running, or `outcome_unknown` provider operation
+or active local run. A session's `updated_at` defines inactivity; an artifact's
+`created_at` defines its age. Session deletion also removes all of its
+generations, reports, and runs. Terminal provider/deletion operation details
+and tombstones are pruned after 30 days. Expired idempotency response bodies
+are redacted after 30 days, while minimal key/fingerprint tombstones remain
+indefinitely. Active, running, and `outcome_unknown` provider operations are
+never automatically purged.
+
+SQLite commits and filesystem deletion cannot be one atomic transaction. A
+deletion operation is committed before file removal; if the process stops
+midway, startup resumes it. Missing files are treated as already removed.
+For disaster recovery, restore the SQLite database and artifact volume from
+the same backup point. A restore can reintroduce data that had been deleted
+after the backup; restore does not replay provider calls. Keep backups outside
+the service volume and apply the installation's privacy and deletion policy
+to those backups separately.
+
 ## Snapshot example
 
 ```json
@@ -444,14 +566,14 @@ untrusted data and must still pass Open Plotter's existing SVG import checks.
 | HTTP | Example codes |
 | --- | --- |
 | `400` | `idempotency_key_required`, `invalid_precondition` |
-| `404` | `session_not_found`, `brief_revision_not_found`, `operation_not_found`, `generation_not_found`, `processing_run_not_found`, `artifact_not_found` |
-| `409` | `approval_already_decided`, `candidate_not_ready`, `generation_state_conflict`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `processing_run_active`, `refinement_state_conflict`, `stale_brief_revision` |
-| `410` | `artifact_missing`, `artifact_corrupt` (includes expected/actual integrity details) |
+| `404` | `session_not_found`, `brief_revision_not_found`, `operation_not_found`, `generation_not_found`, `processing_run_not_found`, `artifact_not_found`, `deletion_operation_not_found` |
+| `409` | `approval_already_decided`, `candidate_not_ready`, `deletion_conflict`, `generation_state_conflict`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `operation_outcome_not_unknown`, `processing_run_active`, `refinement_state_conflict`, `session_deleting`, `artifact_deleting`, `stale_brief_revision` |
+| `410` | `session_deleted`, `generation_deleted`, `candidate_deleted`, `processing_run_deleted`, `artifact_deleted`, `artifact_missing`, `artifact_corrupt`, `idempotency_resource_deleted` (artifact integrity errors include expected/actual details) |
 | `412` | `precondition_failed` |
 | `413` | `request_too_large` |
-| `422` | `invalid_request`, `invalid_brief`, `invalid_candidate_count`, `invalid_dimensions`, `invalid_processing_settings`, `invalid_refinement_answer`, `invalid_refinement_request` |
+| `422` | `invalid_request`, `invalid_brief`, `invalid_candidate_count`, `invalid_dimensions`, `invalid_outcome_resolution`, `invalid_processing_settings`, `invalid_refinement_answer`, `invalid_refinement_request` |
 | `503` | `image_provider_unavailable`, `refinement_provider_unavailable` |
 | `428` | `precondition_required` |
 
-This API still does not expose deletion. Keep the manual SVG workflow
-available when the optional service is disabled or unavailable.
+Keep the manual SVG workflow available when the optional service is disabled
+or unavailable.

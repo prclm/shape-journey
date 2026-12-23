@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .api_store import SQLiteStore, StaleSession
+from .api_store import SQLiteStore, SessionDeleting, StaleSession
+from .deletion_service import DeletionService
 from .operations import (
     OperationService,
     ProviderOutcomeUnknown,
@@ -13,10 +14,17 @@ from .refinement import SYSTEM_PROMPT, ChatProvider, parse_refinement_response
 
 
 class RefinementService:
-    def __init__(self, store: SQLiteStore, provider: ChatProvider, model: str | None = None) -> None:
+    def __init__(
+        self,
+        store: SQLiteStore,
+        provider: ChatProvider,
+        model: str | None = None,
+        deletion_service: DeletionService | None = None,
+    ) -> None:
         self.store = store
         self.provider = provider
         self.model = model
+        self.deletion_service = deletion_service
         self.operations = OperationService(store)
 
     def run_step(
@@ -114,10 +122,19 @@ class RefinementService:
                     "stale_refinement_result",
                     "The session changed while refinement was running; its result was not applied.",
                 ) from exc
+            except SessionDeleting as exc:
+                raise ProviderRejected(
+                    "session_deleting",
+                    "The refinement result was not applied because the session is being deleted.",
+                ) from exc
             return ProviderResult(
                 result_resource_id=(
                     f"/api/v1/sessions/{session_id}/brief-revisions/{revision}"
                 ),
             )
 
-        self.operations.execute_reserved(operation_id, provider_call)
+        try:
+            self.operations.execute_reserved(operation_id, provider_call)
+        finally:
+            if self.deletion_service is not None:
+                self.deletion_service.process_pending_deletions(session_id)
