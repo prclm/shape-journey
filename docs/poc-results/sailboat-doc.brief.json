@@ -1,0 +1,17 @@
+{
+  "subject": "sailboat silhouette",
+  "characteristic_features": [],
+  "pose_description": "As specified by the user.",
+  "style": "As specified by the user.",
+  "constraints": {
+    "width_mm": 120.0,
+    "height_mm": 100.0,
+    "single_color": true,
+    "connected_silhouette": true,
+    "internal_cutouts": true
+  },
+  "refinement": {
+    "completed": false,
+    "user_approved": true
+  }
+}

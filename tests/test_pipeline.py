@@ -1,0 +1,100 @@
+import json
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from shapejourney.cli import main
+from shapejourney.mask import extract_mask
+
+
+def raster(path, disconnected=False, hole=False):
+    image = Image.new("RGB", (200, 200), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((30, 30, 150, 150), fill="black")
+    if disconnected:
+        draw.rectangle((170, 170, 180, 180), fill="black")
+    if hole:
+        draw.ellipse((70, 70, 110, 110), fill="white")
+    image.save(path)
+
+
+def test_file_pipeline_preserves_shape_and_hole(tmp_path):
+    source = tmp_path / "source.png"
+    output = tmp_path / "design.svg"
+    raster(source, hole=True)
+
+    assert main(["generate", "--prompt", "a square", "--input", str(source),
+                 "--width", "120", "--height", "100", "--output", str(output)]) == 0
+
+    report = json.loads((tmp_path / "design.report.json").read_text())
+    assert report["status"] == "review_required"
+    assert report["connected_components"] == 1
+    assert report["hole_count"] == 1
+    root = ET.parse(output).getroot()
+    assert root.get("width") == "120mm"
+    assert root.get("height") == "100mm"
+    preview = np.asarray(Image.open(tmp_path / "design.preview.png").convert("RGB"))
+    assert preview[200, 200].mean() < 10
+    assert preview[300, 360].mean() > 245
+    mask = np.asarray(Image.open(tmp_path / "design.mask.png"))
+    assert mask[40, 40] == 0 and mask[90, 90] == 255
+    assert (tmp_path / "design.candidate-1.png").exists()
+    assert (tmp_path / "design.brief.json").exists()
+    assert (tmp_path / "design.settings.json").exists()
+    assert (tmp_path / "design.prompt.txt").exists()
+
+
+def test_disconnected_components_are_not_discarded(tmp_path):
+    source = tmp_path / "source.png"
+    raster(source, disconnected=True)
+    assert main(["generate", "--prompt", "two shapes", "--input", str(source),
+                 "--output", str(tmp_path / "design.svg")]) == 1
+    report = json.loads((tmp_path / "design.report.json").read_text())
+    assert report["connected_components"] == 2
+    assert report["status"] == "failed"
+    assert np.asarray(Image.open(tmp_path / "design.mask.png"))[175, 175] == 0
+
+
+def test_small_hole_and_attached_detail_warn_without_removal(tmp_path):
+    source = tmp_path / "source.png"
+    image = Image.new("RGB", (200, 200), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((30, 30, 150, 150), fill="black")
+    draw.rectangle((150, 80, 175, 81), fill="black")
+    draw.rectangle((80, 80, 83, 83), fill="white")
+    image.save(source)
+    assert main(["generate", "--prompt", "test", "--input", str(source),
+                 "--min-detail-mm", "3", "--min-cutout-mm", "5",
+                 "--output", str(tmp_path / "design.svg")]) == 0
+    report = json.loads((tmp_path / "design.report.json").read_text())
+    assert report["hole_count"] == 1
+    assert any("Cutout" in warning for warning in report["warnings"])
+    assert any("small detail or thin connection" in warning for warning in report["warnings"])
+    assert np.asarray(Image.open(tmp_path / "design.mask.png"))[80, 170] == 0
+
+
+def test_blank_image_fails_validation(tmp_path):
+    source = tmp_path / "blank.png"
+    Image.new("RGB", (100, 100), "white").save(source)
+    assert main(["generate", "--prompt", "test", "--input", str(source),
+                 "--output", str(tmp_path / "design.svg")]) == 1
+    report = json.loads((tmp_path / "design.report.json").read_text())
+    assert report["connected_components"] == 0
+    assert report["status"] == "failed"
+
+
+def test_threshold_and_transparency():
+    image = Image.new("RGB", (2, 1))
+    image.putdata([(0, 0, 0), (255, 255, 255)])
+    assert extract_mask(image).tolist() == [[255, 0]]
+
+
+def test_input_validation(tmp_path, monkeypatch, capsys):
+    for key in ("LITELLM_BASE_URL", "LITELLM_API_KEY", "LITELLM_IMAGE_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    import pytest
+    with pytest.raises(SystemExit) as exc:
+        main(["generate", "--prompt", "fox", "--output", str(tmp_path / "design.svg")])
+    assert exc.value.code == 2
+    assert "LITELLM_BASE_URL" in capsys.readouterr().err

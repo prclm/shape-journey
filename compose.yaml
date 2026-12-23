@@ -1,0 +1,11 @@
+services:
+  shapejourney:
+    build: .
+    environment:
+      LITELLM_BASE_URL: ${LITELLM_BASE_URL:-}
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
+      LITELLM_IMAGE_MODEL: ${LITELLM_IMAGE_MODEL:-}
+    volumes:
+      - ./output:/output
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -11,6 +11,8 @@ delivery principles derived from the initial product conversation.
 - [Design Refinement](design-refinement.md) - the human-in-the-loop V3 workflow.
 - [V2 Prompt Recipe](prompt-recipe-v2.md) - the frozen image-prompt structure.
 - [Roadmap](roadmap.md) - the V1 scope and future evolution.
+- [Proof-of-concept results](poc-results/README.md) - traced reference images,
+  previews and validation reports.
 
 ## Source
 

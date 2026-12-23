@@ -1,0 +1,1 @@
+"""ShapeJourney local silhouette pipeline."""

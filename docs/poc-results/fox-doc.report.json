@@ -1,0 +1,37 @@
+{
+  "status": "review_required",
+  "passed": true,
+  "connected_components": 1,
+  "closed_contours": true,
+  "hole_count": 2,
+  "hole_min_bounding_sizes_mm": [
+    0.239,
+    0.239
+  ],
+  "node_count": 30,
+  "target_width_mm": 120.0,
+  "target_height_mm": 100.0,
+  "minimum_detail_mm": 1.0,
+  "minimum_cutout_mm": 1.0,
+  "issues": [],
+  "warnings": [
+    "Cutout bounding box is approximately 0.24 mm, below 1 mm",
+    "Cutout bounding box is approximately 0.24 mm, below 1 mm",
+    "Possible small detail or thin connection below 1 mm; inspect manually",
+    "Visual recognition, SVG self-intersections and overlapping cut lines require manual review"
+  ],
+  "selected_candidate": 1,
+  "candidates": [
+    {
+      "index": 1,
+      "status": "review_required",
+      "issues": [],
+      "warnings": [
+        "Cutout bounding box is approximately 0.24 mm, below 1 mm",
+        "Cutout bounding box is approximately 0.24 mm, below 1 mm",
+        "Possible small detail or thin connection below 1 mm; inspect manually",
+        "Visual recognition, SVG self-intersections and overlapping cut lines require manual review"
+      ]
+    }
+  ]
+}

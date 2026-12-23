@@ -1,0 +1,13 @@
+{
+  "provider": "file",
+  "model": null,
+  "candidate_count": 1,
+  "threshold": 128,
+  "potrace": {
+    "turdsize": 0,
+    "alphamax": 1,
+    "opttolerance": 0.2
+  },
+  "min_detail_mm": 1.0,
+  "min_cutout_mm": 1.0
+}
