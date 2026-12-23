@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from threading import Event
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
 
 from shapejourney.api import create_app
 from shapejourney.api_store import SQLiteStore, _timestamp, _utc_now
 from shapejourney.artifact_storage import ArtifactStorage
 from shapejourney.deletion_service import DeletionService
+from shapejourney.generation_service import GenerationService
 
 
 def _new_session(client: TestClient) -> dict:
@@ -120,6 +124,57 @@ def test_artifact_delete_waits_for_references_and_removes_file(tmp_path):
     downloaded = client.get(f"/api/v1/artifacts/{artifact_id}")
     assert downloaded.status_code == 410
     assert downloaded.json()["error"]["code"] == "artifact_deleted"
+
+
+def test_artifact_paths_can_be_shared_and_migrate_from_unique_schema(tmp_path):
+    database = tmp_path / "api.sqlite3"
+    store = SQLiteStore(database)
+    with store._connect() as connection:
+        connection.execute(
+            "CREATE UNIQUE INDEX legacy_artifact_relative_path ON artifacts(relative_path)"
+        )
+    store = SQLiteStore(database)
+    storage = ArtifactStorage(tmp_path / "artifacts")
+    client = TestClient(create_app(store, artifact_storage=storage))
+    session = _new_session(client)
+    artifact_id, _ = _seed_raw_artifact(store, storage, session["id"])
+    second_id = "d" * 32
+    with store._connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO artifacts (
+                id, session_id, generation_id, candidate_id, run_id, brief_revision,
+                kind, content_type, size_bytes, sha256, relative_path, created_at
+            )
+            SELECT ?, session_id, generation_id, candidate_id, run_id, brief_revision,
+                kind, content_type, size_bytes, sha256, relative_path, created_at
+            FROM artifacts WHERE id = ?
+            """,
+            (second_id, artifact_id),
+        )
+    shared_path = storage.path(artifact_id)
+
+    first_delete = client.delete(
+        f"/api/v1/artifacts/{artifact_id}",
+        headers={"Idempotency-Key": "delete-first-shared", "If-Match": '"session-1"'},
+    )
+    first_state = client.get(first_delete.headers["location"]).json()
+
+    assert first_state["state"] == "succeeded"
+    assert shared_path.exists()
+    assert client.get(f"/api/v1/artifacts/{second_id}").status_code == 200
+
+    current = client.get(f"/api/v1/sessions/{session['id']}").json()
+    second_delete = client.delete(
+        f"/api/v1/artifacts/{second_id}",
+        headers={
+            "Idempotency-Key": "delete-last-shared",
+            "If-Match": f'"session-{current["session_version"]}"',
+        },
+    )
+
+    assert client.get(second_delete.headers["location"]).json()["state"] == "succeeded"
+    assert not shared_path.exists()
 
 
 def test_unknown_provider_outcome_blocks_session_delete_until_resolved(tmp_path):
@@ -264,6 +319,83 @@ def test_session_delete_prevents_a_queued_provider_handoff(tmp_path):
     operation = store.get_operation(operation_id)
     assert operation["state"] == "cancelled"
     assert operation["provider_handoff_started"] is False
+
+
+def test_session_delete_waits_for_running_provider_without_publishing_results(tmp_path):
+    class BlockingProvider:
+        def __init__(self) -> None:
+            self.started = Event()
+            self.finish = Event()
+            self.calls = 0
+
+        def generate(self, prompt: str, count: int) -> list[Image.Image]:
+            self.calls += 1
+            self.started.set()
+            assert self.finish.wait(timeout=5)
+            image = Image.new("RGB", (200, 200), "white")
+            ImageDraw.Draw(image).rectangle((20, 20, 180, 180), fill="black")
+            return [image]
+
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    app = create_app(store)
+    client = TestClient(app)
+    session = _new_session(client)
+    approval = client.post(
+        f"/api/v1/sessions/{session['id']}/brief-revisions/1/approval",
+        headers={"Idempotency-Key": "approve-running", "If-Match": '"session-1"'},
+        json={"decision": "approve"},
+    )
+    assert approval.status_code == 200
+    target = f"/api/v1/sessions/{session['id']}/generations"
+    reservation, replayed = store.reserve_generation(
+        "running-generation",
+        "POST",
+        target,
+        "sha256:running-generation",
+        session["id"],
+        2,
+        1,
+        {"close_small_cutouts": False},
+    )
+    assert replayed is False
+    generation_id = str(reservation.body["id"])
+    provider = BlockingProvider()
+    service = GenerationService(
+        store,
+        app.state.artifact_storage,
+        provider,
+        app.state.deletion_service,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        generation_future = executor.submit(service.run_generation, generation_id)
+        assert provider.started.wait(timeout=5)
+        current = client.get(f"/api/v1/sessions/{session['id']}").json()
+        deletion = client.delete(
+            f"/api/v1/sessions/{session['id']}",
+            headers={
+                "Idempotency-Key": "delete-running-provider",
+                "If-Match": f'"session-{current["session_version"]}"',
+            },
+        )
+        assert deletion.status_code == 202
+        deletion_state = client.get(deletion.headers["location"]).json()
+        assert deletion_state["state"] == "waiting"
+        operation = client.get(
+            f"/api/v1/operations/{reservation.body['operation_id']}"
+        ).json()
+        assert operation["state"] == "running"
+        assert operation["cancellation_requested"] is True
+        provider.finish.set()
+        generation_future.result(timeout=5)
+
+    deletion_result = client.get(deletion.headers["location"]).json()
+    generation = store.get_generation(generation_id)
+
+    assert deletion_result["state"] == "succeeded"
+    assert provider.calls == 1
+    assert generation is None
+    assert client.get(f"/api/v1/sessions/{session['id']}").status_code == 410
 
 
 def test_startup_resumes_a_persisted_session_deletion(tmp_path):

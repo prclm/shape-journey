@@ -1087,9 +1087,21 @@ def create_app(
         if artifact["state"] == "deleted":
             raise APIError(410, "artifact_deleted", "The artifact was deleted.")
         try:
-            path = artifact_storage.path(artifact_id)
+            path = artifact_storage.path_for_relative(str(artifact["relative_path"]))
         except ValueError as exc:
-            raise APIError(404, "artifact_not_found", "The artifact does not exist.") from exc
+            integrity = {
+                "expected_size_bytes": artifact["size_bytes"],
+                "actual_size_bytes": None,
+                "expected_sha256": artifact["sha256"],
+                "actual_sha256": None,
+            }
+            store.set_artifact_availability(artifact_id, "corrupt", integrity)
+            raise APIError(
+                410,
+                "artifact_corrupt",
+                "The artifact has an invalid stored path.",
+                integrity,
+            ) from exc
         try:
             actual_size = path.stat().st_size
         except FileNotFoundError:

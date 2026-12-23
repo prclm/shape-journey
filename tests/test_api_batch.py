@@ -98,6 +98,7 @@ def test_batch_arrival_processes_each_candidate_and_exposes_snapshots(tmp_path):
     assert all(candidate["intermediate"] is False for candidate in snapshot["candidates"])
     assert all(candidate["session_version"] == snapshot["session_version"] for candidate in snapshot["candidates"])
     assert snapshot["session_version"] > accepted.json()["session_version"]
+    assert not {"progress", "progress_percent"} & snapshot.keys()
 
     for candidate in snapshot["candidates"]:
         assert len(candidate["processing_runs"]) == 1
@@ -137,6 +138,53 @@ def test_batch_arrival_processes_each_candidate_and_exposes_snapshots(tmp_path):
             assert hashlib.sha256(downloaded.content).hexdigest() == artifact["sha256"]
             assert downloaded.headers["content-type"] == artifact["content_type"]
             assert downloaded.headers["x-content-type-options"] == "nosniff"
+
+
+def test_incomplete_provider_batch_is_not_published_or_retried(tmp_path):
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    provider = FakeImageProvider(store, [candidate_image()])
+    client = TestClient(create_app(store, image_provider=provider))
+    session = approved_session(client)
+
+    accepted = start_generation(client, session["id"], candidate_count=2)
+    generation = client.get(f"/api/v1/generations/{accepted.json()['id']}").json()
+    replay = start_generation(client, session["id"], candidate_count=2)
+    operation = client.get(f"/api/v1/operations/{generation['operation_id']}").json()
+    lookup = client.post(
+        "/api/v1/requests/lookup",
+        json={"idempotency_key": "generation-key"},
+    )
+
+    assert generation["state"] == "failed"
+    assert generation["error_code"] == "invalid_provider_response"
+    assert all(candidate["raw_image"] is None for candidate in generation["candidates"])
+    assert all(candidate["state"] == "failed" for candidate in generation["candidates"])
+    assert all(
+        candidate["error_code"] == "invalid_provider_response"
+        for candidate in generation["candidates"]
+    )
+    assert operation["state"] == "failed"
+    assert replay.json() == accepted.json()
+    assert lookup.json()["operation"]["state"] == "failed"
+    assert provider.calls == 1
+
+
+def test_invalid_provider_candidate_does_not_hide_sibling_results(tmp_path):
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    provider = FakeImageProvider(store, [candidate_image(), candidate_image(202)])
+    provider.images[1] = "not-an-image"
+    client = TestClient(create_app(store, image_provider=provider))
+    session = approved_session(client)
+
+    accepted = start_generation(client, session["id"], candidate_count=2)
+    generation = client.get(f"/api/v1/generations/{accepted.json()['id']}").json()
+
+    assert generation["state"] == "completed"
+    assert [candidate["state"] for candidate in generation["candidates"]] == ["completed", "failed"]
+    assert generation["candidates"][0]["raw_image"]["state"] == "available"
+    assert generation["candidates"][1]["raw_image"] is None
+    assert generation["candidates"][1]["error_code"] == "candidate_arrival_failed"
+    assert provider.calls == 1
 
 
 def test_one_candidate_failure_does_not_hide_other_results(tmp_path, monkeypatch):
@@ -316,6 +364,36 @@ def test_artifact_download_rejects_corrupt_content(tmp_path):
     assert refreshed["raw_image"]["integrity"]["expected_sha256"]
 
 
+def test_corrupt_png_svg_and_size_mismatch_are_reported(tmp_path):
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=FakeImageProvider(store, [candidate_image()]),
+    ))
+    session = approved_session(client)
+    accepted = start_generation(client, session["id"], candidate_count=1)
+    generation = client.get(f"/api/v1/generations/{accepted.json()['id']}").json()
+    candidate = generation["candidates"][0]
+    run = candidate["processing_runs"][0]
+    svg = next(item for item in run["artifacts"] if item["kind"] == "svg")
+    preview = next(item for item in run["artifacts"] if item["kind"] == "preview")
+    corruptions = [
+        (candidate["raw_image"], b"x" * candidate["raw_image"]["size_bytes"], "sha256"),
+        (svg, b"x" * svg["size_bytes"], "sha256"),
+        (preview, b"x", "size_bytes"),
+    ]
+
+    for artifact, content, mismatch in corruptions:
+        path = store.database_path.parent / "artifacts" / f"{artifact['id']}.bin"
+        path.write_bytes(content)
+        response = client.get(artifact["download_url"])
+        assert response.status_code == 410
+        assert response.json()["error"]["code"] == "artifact_corrupt"
+        assert response.json()["error"]["details"][f"actual_{mismatch}"] is not None
+        refreshed = client.get(artifact["download_url"])
+        assert refreshed.status_code == 410
+
+
 def test_missing_diagnostic_artifact_has_snapshot_reason(tmp_path):
     store = SQLiteStore(tmp_path / "api.sqlite3")
     client = TestClient(create_app(
@@ -380,13 +458,18 @@ def test_restart_marks_interrupted_generation_unknown_and_keeps_candidate_reproc
 
     recovered = SQLiteStore(database)
     restored = recovered.get_generation(generation["id"])
+    recovered_client = TestClient(create_app(recovered, image_provider=provider))
+    lookup = recovered_client.post(
+        "/api/v1/requests/lookup",
+        json={"idempotency_key": "generation-key"},
+    )
     assert restored["state"] == "outcome_unknown"
     assert restored["candidates"][0]["state"] == "failed"
     assert restored["candidates"][0]["raw_image"] is not None
     assert restored["candidates"][0]["processing_runs"][0]["error_code"] == "service_restarted"
+    assert lookup.json()["operation"]["state"] == "outcome_unknown"
     assert provider.calls == 1
 
-    recovered_client = TestClient(create_app(recovered, image_provider=provider))
     current = recovered_client.get(f"/api/v1/sessions/{session['id']}").json()
     reprocessed = recovered_client.post(
         f"/api/v1/candidates/{candidate['id']}/processing-runs",
