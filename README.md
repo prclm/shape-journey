@@ -3,7 +3,9 @@
 Turn an approved idea into a one-color SVG for a cutting plotter.
 The MVP is a CLI pipeline, not a web UI: it sends a silhouette prompt to a
 LiteLLM image model, traces candidates locally with Potrace, and writes an SVG,
-preview and validation report. See [the roadmap](docs/roadmap.md) and
+preview and validation report. An optional private HTTP API foundation for
+persistent sessions and brief revisions is also available; it does not yet
+provide refinement or generation endpoints. See [the roadmap](docs/roadmap.md) and
 [proof-of-concept results](docs/poc-results/README.md).
 
 ## Run with Docker
@@ -99,6 +101,27 @@ Images that touch the canvas edge may be clipped.
 
 The container's Python dependencies are pinned in `requirements-docker.txt`;
 the Python base image and Debian packages are resolved at build time.
+
+## Private HTTP API foundation
+
+To run the optional API service on the private Docker Compose network:
+
+```bash
+docker compose up --build shapejourney-api
+```
+
+The service is reachable as `http://shapejourney-api:8000` by containers
+attached to the same Compose network. No host port is published. Sessions,
+brief revisions and idempotency records are stored in the persistent
+`shapejourney-data` volume. The API currently covers session creation and
+reading, immutable brief revisions, explicit approvals, conditional updates
+and idempotency lookup. Refinement, image generation, candidate processing,
+artifact retrieval and deletion are not implemented over HTTP yet; continue
+using the CLI for the existing workflow.
+
+The service has no API token or per-user authorization. It must remain on a
+trusted private Docker network. See the [HTTP API contract](docs/api.md) for
+the current routes, data behavior and trust boundary.
 
 ## Development
 

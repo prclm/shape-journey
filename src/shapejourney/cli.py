@@ -58,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--review-findings", action="store_true",
         help="Interactively review and optionally accept non-integrity findings",
     )
+
+    serve_parser = commands.add_parser("serve", help="Run the private Shape Journey HTTP API")
+    serve_parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    serve_parser.add_argument("--port", type=int, default=8000, help="HTTP port")
     return parser
 
 
@@ -233,7 +237,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "refine":
             return _refine(args, parser)
-        return _generate(args, parser)
+        if args.command == "generate":
+            return _generate(args, parser)
+        if not 1 <= args.port <= 65535:
+            parser.error("--port must be between 1 and 65535")
+        import uvicorn
+
+        uvicorn.run("shapejourney.api:create_app", factory=True, host=args.host, port=args.port)
+        return 0
     except (EOFError, KeyboardInterrupt):
         print("\nCancelled; no brief was approved.", file=sys.stderr)
         return 1
