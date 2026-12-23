@@ -63,10 +63,18 @@ def validate_svg(
             if remaining_components != component_count or np.any((mask > 0) & (opened == 0)):
                 warnings.append(f"Possible small detail or thin connection below {min_detail_mm:g} mm; inspect manually")
     node_count = sum(len(re.findall(r"[MmLlHhVvCcSsQqTtAa]", path.get("d", ""))) for path in paths)
+    has_review_finding = bool(warnings)
     warnings.append("Visual recognition, SVG self-intersections and overlapping cut lines require manual review")
+    check_status = "failed" if issues else "review_required" if has_review_finding else "passed"
     return {
         "status": "failed" if issues else "review_required",
+        "check_status": check_status,
         "passed": not issues,
+        "measurements_are_approximate": True,
+        "limitations": (
+            "Measurements and diagnostic markings are approximate; this report is not "
+            "a guarantee of visual quality, cuttability, or physical execution."
+        ),
         "connected_components": component_count,
         "closed_contours": closed,
         "hole_count": len(holes),

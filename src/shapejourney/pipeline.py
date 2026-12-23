@@ -82,30 +82,60 @@ def write_processing_artifacts(
     Image.fromarray(255 - processed.mask).save(mask_path)
 
     preview_path = output.with_suffix(".preview.png")
-    cairosvg.svg2png(
-        bytestring=processed.svg.encode("utf-8"),
-        write_to=str(preview_path),
-        output_width=800,
-        background_color="white",
-    )
-    diagnostic_path = output.with_suffix(".diagnostic.png")
-    create_diagnostic_preview(preview_path, diagnostic_path, processed.mask, processed.report)
-
     paths = {
         "mask": mask_path,
         "svg": output,
-        "preview": preview_path,
-        "diagnostic": diagnostic_path,
-        "report": output.with_suffix(".report.json"),
-        "settings": output.with_suffix(".settings.json"),
     }
+    try:
+        cairosvg.svg2png(
+            bytestring=processed.svg.encode("utf-8"),
+            write_to=str(preview_path),
+            output_width=800,
+            background_color="white",
+        )
+    except Exception as exc:
+        preview_path.unlink(missing_ok=True)
+        processed.report["preview"] = {
+            "state": "failed",
+            "reason": "preview_render_failed",
+            "message": f"{type(exc).__name__}: {exc}"[:500],
+        }
+        processed.report["diagnostic"] = {
+            "state": "not_generated",
+            "reason": "preview_unavailable",
+        }
+    else:
+        paths["preview"] = preview_path
+        diagnostic_path = output.with_suffix(".diagnostic.png")
+        try:
+            create_diagnostic_preview(
+                preview_path,
+                diagnostic_path,
+                processed.mask,
+                processed.report,
+            )
+        except Exception as exc:
+            diagnostic_path.unlink(missing_ok=True)
+            processed.report["diagnostic"] = {
+                "state": "failed",
+                "reason": "diagnostic_generation_failed",
+                "message": f"{type(exc).__name__}: {exc}"[:500],
+            }
+        else:
+            paths["diagnostic"] = diagnostic_path
+            processed.report["diagnostic"] = {"state": "available"}
+
     if processed.original_svg is not None:
         original_path = output.with_suffix(".orig.svg")
         original_path.write_text(processed.original_svg, encoding="utf-8")
         processed.report["original_svg"] = original_path.name
         paths["original_svg"] = original_path
-    paths["report"].write_text(json.dumps(processed.report, indent=2) + "\n", encoding="utf-8")
-    paths["settings"].write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    report_path = output.with_suffix(".report.json")
+    report_path.write_text(json.dumps(processed.report, indent=2) + "\n", encoding="utf-8")
+    paths["report"] = report_path
+    settings_path = output.with_suffix(".settings.json")
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    paths["settings"] = settings_path
     return paths
 
 
