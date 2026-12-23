@@ -39,6 +39,21 @@ SVG + preview + report
 AI models may run locally or through APIs. Image processing, geometry checks,
 vectorization, previews, and export run locally.
 
+## Private HTTP API foundation
+
+An optional FastAPI service provides persistent sessions, immutable brief
+revisions, approvals, optimistic concurrency, and request idempotency. SQLite
+state is stored on a persistent volume and session snapshots carry a monotonic
+version. Brief approval belongs to one exact revision; editing creates a new
+unapproved revision without changing older revisions.
+
+The service is intended for a trusted private Docker network. No host port,
+service token, or per-user authorization is configured by default. Do not
+publish it to an untrusted network. Provider operations and generation
+orchestration are not part of this initial API foundation; future provider
+requests must persist idempotency records before handoff and must not retry
+uncertain paid operations automatically.
+
 ## Core components
 
 ### Design refinement

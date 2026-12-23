@@ -10,3 +10,15 @@ services:
       - ./output:/output
     extra_hosts:
       - "host.docker.internal:host-gateway"
+  shapejourney-api:
+    build: .
+    command: ["serve", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SHAPEJOURNEY_DATA_DIR: /var/lib/shapejourney
+    volumes:
+      - shapejourney-data:/var/lib/shapejourney
+    expose:
+      - "8000"
+
+volumes:
+  shapejourney-data:
