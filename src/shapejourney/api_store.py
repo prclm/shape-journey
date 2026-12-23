@@ -61,6 +61,14 @@ class ImageProviderUnavailable(Exception):
     pass
 
 
+class RefinementProviderUnavailable(Exception):
+    pass
+
+
+class RefinementStateConflict(Exception):
+    pass
+
+
 class OperationNotFound(Exception):
     pass
 
@@ -258,6 +266,16 @@ class SQLiteStore:
             for name, definition in generation_migrations.items():
                 if name not in generation_columns:
                     connection.execute(f"ALTER TABLE generations ADD COLUMN {name} {definition}")
+            artifact_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(artifacts)")
+            }
+            artifact_migrations = {
+                "availability_state": "TEXT NOT NULL DEFAULT 'available'",
+                "integrity_json": "TEXT",
+            }
+            for name, definition in artifact_migrations.items():
+                if name not in artifact_columns:
+                    connection.execute(f"ALTER TABLE artifacts ADD COLUMN {name} {definition}")
 
     def recover_interrupted_operations(self) -> None:
         now = _timestamp(_utc_now())
@@ -306,6 +324,16 @@ class SQLiteStore:
                         SELECT 1 FROM generations g
                         WHERE g.operation_id = operations.id AND g.state = 'failed'
                     )
+                    """,
+                    (now,),
+                )
+                connection.execute(
+                    """
+                    UPDATE operations
+                    SET state = 'succeeded', stage = 'succeeded',
+                        operation_version = operation_version + 1, updated_at = ?
+                    WHERE state = 'running' AND kind = 'refinement'
+                      AND result_resource_id IS NOT NULL
                     """,
                     (now,),
                 )
@@ -422,6 +450,88 @@ class SQLiteStore:
             })
 
         return self.execute_idempotently(key, method, target_path, fingerprint, mutation)
+
+    def reserve_refinement(
+        self,
+        key: str,
+        target_path: str,
+        fingerprint: str,
+        session_id: str,
+        expected_session_version: int,
+        answer: str | None,
+        finish_early: bool,
+        provider_available: bool,
+    ) -> tuple[StoredResponse, bool]:
+        operation_id = f"op_{uuid.uuid4().hex}"
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            session = connection.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,),
+            ).fetchone()
+            if session is None:
+                raise SessionNotFound
+            if session["session_version"] != expected_session_version:
+                raise StaleSession
+            revision = connection.execute(
+                """
+                SELECT brief_json, approval_state FROM brief_revisions
+                WHERE session_id = ? AND revision = ?
+                """,
+                (session_id, session["current_revision"]),
+            ).fetchone()
+            if revision is None:
+                raise RefinementStateConflict
+            brief = json.loads(revision["brief_json"])
+            refinement = brief.get("refinement")
+            if not isinstance(refinement, dict) or refinement.get("completed") is True:
+                raise RefinementStateConflict
+            if revision["approval_state"] == "approved":
+                raise RefinementStateConflict
+            pending_question = refinement.get("pending_question")
+            if pending_question and answer is None and not finish_early:
+                raise RefinementStateConflict
+            if not pending_question and answer is not None:
+                raise RefinementStateConflict
+            if not provider_available:
+                raise RefinementProviderUnavailable
+            active_operation = connection.execute(
+                """
+                SELECT 1 FROM operations
+                WHERE kind = 'refinement' AND target_path = ?
+                  AND state IN ('queued', 'running')
+                LIMIT 1
+                """,
+                (target_path,),
+            ).fetchone()
+            if active_operation is not None:
+                raise RefinementStateConflict
+
+            now = _timestamp(_utc_now())
+            connection.execute(
+                """
+                INSERT INTO operations (
+                    id, kind, method, target_path, request_fingerprint, idempotency_key,
+                    state, stage, operation_version, created_at, updated_at
+                ) VALUES (?, 'refinement', 'POST', ?, ?, ?, 'queued', 'queued', 1, ?, ?)
+                """,
+                (operation_id, target_path, fingerprint, key, now, now),
+            )
+            return StoredResponse(202, {
+                "operation_id": operation_id,
+                "session_id": session_id,
+                "base_brief_revision": session["current_revision"],
+                "base_session_version": expected_session_version,
+                "state": "queued",
+                "operation_version": 1,
+            }, operation_id)
+
+        return self.execute_idempotently(
+            key,
+            "POST",
+            target_path,
+            fingerprint,
+            mutation,
+        )
 
     def begin_provider_handoff(self, operation_id: str) -> bool:
         now = _timestamp(_utc_now())
@@ -829,7 +939,7 @@ class SQLiteStore:
 
     @staticmethod
     def _artifact_snapshot(row: sqlite3.Row) -> dict[str, object]:
-        return {
+        snapshot: dict[str, object] = {
             "id": row["id"],
             "kind": row["kind"],
             "content_type": row["content_type"],
@@ -841,7 +951,11 @@ class SQLiteStore:
             "candidate_id": row["candidate_id"],
             "run_id": row["run_id"],
             "brief_revision": row["brief_revision"],
+            "state": row["availability_state"],
         }
+        if row["integrity_json"] is not None:
+            snapshot["integrity"] = json.loads(row["integrity_json"])
+        return snapshot
 
     @classmethod
     def _generation_snapshot(
@@ -942,6 +1056,50 @@ class SQLiteStore:
             "SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at, id",
             (run_id,),
         ).fetchall()
+        report = json.loads(run["report_json"]) if run["report_json"] is not None else None
+        diagnostic_artifact = next(
+            (artifact for artifact in artifacts if artifact["kind"] == "diagnostic"),
+            None,
+        )
+        if diagnostic_artifact is not None:
+            diagnostic: dict[str, object] = {
+                "state": diagnostic_artifact["availability_state"],
+                "artifact": cls._artifact_snapshot(diagnostic_artifact),
+            }
+            if diagnostic_artifact["availability_state"] == "missing":
+                diagnostic["reason"] = "artifact_file_missing"
+            elif diagnostic_artifact["availability_state"] == "corrupt":
+                diagnostic["reason"] = "artifact_integrity_check_failed"
+            if diagnostic_artifact["integrity_json"] is not None:
+                diagnostic["integrity"] = json.loads(diagnostic_artifact["integrity_json"])
+        elif isinstance(report, dict) and isinstance(report.get("diagnostic"), dict):
+            diagnostic = report["diagnostic"]
+        elif run["state"] in {"queued", "processing"}:
+            diagnostic = {"state": "pending"}
+        elif run["state"] == "failed":
+            diagnostic = {
+                "state": "failed",
+                "reason": run["error_code"] or run["stage"],
+            }
+        else:
+            diagnostic = {
+                "state": "not_generated",
+                "reason": "diagnostic_artifact_missing",
+            }
+
+        if isinstance(report, dict):
+            check_status = report.get("check_status", report.get("status", "check_error"))
+            findings = {
+                "issues": report.get("issues", []),
+                "warnings": report.get("warnings", []),
+            }
+        else:
+            check_status = "check_error" if run["state"] == "failed" else "pending"
+            findings = {
+                "issues": [run["error_message"]] if run["error_message"] else [],
+                "warnings": [],
+            }
+
         snapshot: dict[str, object] = {
             "id": run["id"],
             "candidate_id": run["candidate_id"],
@@ -952,12 +1110,15 @@ class SQLiteStore:
             "stage": run["stage"],
             "settings": json.loads(run["settings_json"]),
             "artifacts": [cls._artifact_snapshot(artifact) for artifact in artifacts],
+            "diagnostic": diagnostic,
+            "check_status": check_status,
+            "findings": findings,
             "session_version": run["session_version"],
             "created_at": run["created_at"],
             "updated_at": run["updated_at"],
         }
-        if run["report_json"] is not None:
-            snapshot["report"] = json.loads(run["report_json"])
+        if report is not None:
+            snapshot["report"] = report
         for name in ("error_code", "error_message"):
             if run[name] is not None:
                 snapshot[name] = run[name]
@@ -1022,6 +1183,42 @@ class SQLiteStore:
             "candidate_id": row["candidate_id"],
         }
 
+    def set_artifact_availability(
+        self,
+        artifact_id: str,
+        state: str,
+        integrity: dict[str, object] | None = None,
+    ) -> None:
+        if state not in {"available", "missing", "corrupt"}:
+            raise ValueError("Invalid artifact availability state.")
+        integrity_json = canonical_json(integrity) if integrity is not None else None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                artifact = connection.execute(
+                    "SELECT session_id, availability_state, integrity_json FROM artifacts WHERE id = ?",
+                    (artifact_id,),
+                ).fetchone()
+                if artifact is None:
+                    connection.commit()
+                    return
+                if (
+                    artifact["availability_state"] != state
+                    or artifact["integrity_json"] != integrity_json
+                ):
+                    connection.execute(
+                        """
+                        UPDATE artifacts SET availability_state = ?, integrity_json = ?
+                        WHERE id = ?
+                        """,
+                        (state, integrity_json, artifact_id),
+                    )
+                    self._bump_session_version(connection, artifact["session_id"], _timestamp(_utc_now()))
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
     @staticmethod
     def _insert_artifact(connection: sqlite3.Connection, artifact: dict[str, object]) -> None:
         connection.execute(
@@ -1047,6 +1244,74 @@ class SQLiteStore:
                 _timestamp(_utc_now()),
             ),
         )
+
+    def complete_refinement_step(
+        self,
+        operation_id: str,
+        session_id: str,
+        expected_revision: int,
+        expected_session_version: int,
+        brief: dict[str, object],
+        work_title: dict[str, object],
+    ) -> int:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                session = connection.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,),
+                ).fetchone()
+                if session is None:
+                    raise SessionNotFound
+                if (
+                    session["session_version"] != expected_session_version
+                    or session["current_revision"] != expected_revision
+                ):
+                    raise StaleSession
+                now = _timestamp(_utc_now())
+                revision = expected_revision + 1
+                connection.execute(
+                    """
+                    INSERT INTO brief_revisions (
+                        session_id, revision, brief_json, approval_state, approved_at,
+                        work_title_json, created_at
+                    ) VALUES (?, ?, ?, 'not_approved', NULL, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        revision,
+                        canonical_json(brief),
+                        canonical_json(work_title),
+                        now,
+                    ),
+                )
+                session_version = expected_session_version + 1
+                connection.execute(
+                    """
+                    UPDATE sessions
+                    SET current_revision = ?, session_version = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (revision, session_version, now, session_id),
+                )
+                result_resource_id = (
+                    f"/api/v1/sessions/{session_id}/brief-revisions/{revision}"
+                )
+                operation_update = connection.execute(
+                    """
+                    UPDATE operations
+                    SET result_resource_id = ?, operation_version = operation_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND state = 'running' AND kind = 'refinement'
+                    """,
+                    (result_resource_id, now, operation_id),
+                )
+                if operation_update.rowcount != 1:
+                    raise OperationStateConflict
+                connection.commit()
+                return revision
+            except Exception:
+                connection.rollback()
+                raise
 
     def record_candidate_arrival(
         self,

@@ -3,10 +3,9 @@
 Turn an approved idea into a one-color SVG for a cutting plotter.
 The MVP is a CLI pipeline, not a web UI: it sends a silhouette prompt to a
 LiteLLM image model, traces candidates locally with Potrace, and writes an SVG,
-preview and validation report. An optional private HTTP API foundation for
-persistent sessions and brief revisions is also available; it does not yet
-provide refinement or generation endpoints. See [the roadmap](docs/roadmap.md) and
-[proof-of-concept results](docs/poc-results/README.md).
+preview and validation report. An optional private HTTP API supports persistent
+sessions, refinement, batch generation, local processing and artifact retrieval.
+See [the roadmap](docs/roadmap.md) and [proof-of-concept results](docs/poc-results/README.md).
 
 ## Run with Docker
 
@@ -115,13 +114,15 @@ attached to the same Compose network. No host port is published. Sessions,
 brief revisions and idempotency records are stored in the persistent
 `shapejourney-data` volume. The API covers session creation and reading,
 immutable brief revisions, explicit approvals, conditional updates,
-idempotency lookup, asynchronous image generation, automatic per-candidate
-processing, candidate reprocessing and artifact retrieval. Refinement and
-deletion are not implemented over HTTP; the existing CLI remains available.
-The API service needs `LITELLM_BASE_URL`, `LITELLM_API_KEY`, and
-`LITELLM_IMAGE_MODEL` from the Compose environment to generate image batches.
-Generation prompts and model requests are sent to that configured LiteLLM
-service; candidate images returned by it are persisted in the volume.
+idempotency lookup, asynchronous refinement and image generation, automatic
+per-candidate processing, candidate reprocessing and artifact retrieval.
+Deletion is not implemented over HTTP; the existing CLI remains available.
+The API service needs `LITELLM_BASE_URL`, `LITELLM_API_KEY`,
+`LITELLM_REFINEMENT_MODEL`, and `LITELLM_IMAGE_MODEL` from the Compose
+environment. Refinement can suggest an optional work title in the same chat
+response; an unavailable title does not block refinement or generation.
+Prompts and model requests are sent to the configured LiteLLM service;
+candidate images returned by it are persisted in the volume.
 
 The service has no API token or per-user authorization. It must remain on a
 trusted private Docker network. See the [HTTP API contract](docs/api.md) for

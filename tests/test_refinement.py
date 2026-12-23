@@ -127,3 +127,44 @@ def test_refinement_rejects_repeated_question():
     with pytest.raises(ValueError, match="repeated"):
         refine_step(FakeChat([response(False, question="  Which   pose? ")]),
                     "fox", 120, 100, history, False)
+
+
+def test_work_title_is_optional_and_rejects_paths_or_file_extensions():
+    valid = json.loads(response(True))
+    valid["work_title"] = "  Sitting   Fox  "
+    available = refine_step(
+        FakeChat([json.dumps(valid)]),
+        "fox",
+        120,
+        100,
+        [],
+        False,
+    )
+    assert available.work_title == "Sitting Fox"
+    assert available.work_title_reason is None
+
+    invalid = json.loads(response(True))
+    invalid["work_title"] = "../Sitting Fox.svg"
+    unavailable = refine_step(
+        FakeChat([json.dumps(invalid)]),
+        "fox",
+        120,
+        100,
+        [],
+        False,
+    )
+    assert unavailable.work_title is None
+    assert unavailable.work_title_reason == "invalid_format"
+
+    too_long = json.loads(response(True))
+    too_long["work_title"] = "x" * 121
+    rejected = refine_step(
+        FakeChat([json.dumps(too_long)]),
+        "fox",
+        120,
+        100,
+        [],
+        False,
+    )
+    assert rejected.work_title is None
+    assert rejected.work_title_reason == "invalid_format"

@@ -7,6 +7,8 @@ from PIL import Image, ImageDraw
 from shapejourney.brief import build_brief
 from shapejourney.cli import main
 from shapejourney.mask import extract_mask
+from shapejourney.report import validate_svg
+from shapejourney.vectorize import vectorize
 
 
 def raster(path, disconnected=False, hole=False):
@@ -18,6 +20,22 @@ def raster(path, disconnected=False, hole=False):
     if hole:
         draw.ellipse((70, 70, 110, 110), fill="white")
     image.save(path)
+
+
+def test_check_status_separates_pass_from_review_and_failure():
+    mask = np.zeros((200, 200), dtype=np.uint8)
+    mask[30:170, 30:170] = 255
+    svg = vectorize(mask, 120, 100)
+
+    passed = validate_svg(svg, mask, 120, 100, 0.1, 0.1)
+    needs_review = validate_svg(svg, mask, 120, 100, 1.0, 1.0)
+    failed = validate_svg(svg, np.zeros_like(mask), 120, 100, 0.1, 0.1)
+
+    assert passed["check_status"] == "passed"
+    assert passed["warnings"]
+    assert passed["measurements_are_approximate"] is True
+    assert needs_review["check_status"] == "review_required"
+    assert failed["check_status"] == "failed"
 
 
 def test_file_pipeline_preserves_shape_and_hole(tmp_path):

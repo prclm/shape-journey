@@ -1,3 +1,4 @@
+import hashlib
 from io import BytesIO
 
 from fastapi.testclient import TestClient
@@ -104,6 +105,12 @@ def test_batch_arrival_processes_each_candidate_and_exposes_snapshots(tmp_path):
         assert run["state"] == "completed"
         assert run["brief_revision"] == 1
         assert run["session_version"] == snapshot["session_version"]
+        assert run["check_status"] == "review_required"
+        assert run["diagnostic"]["state"] == "available"
+        assert run["diagnostic"]["artifact"]["run_id"] == run["id"]
+        assert isinstance(run["findings"]["issues"], list)
+        assert isinstance(run["findings"]["warnings"], list)
+        assert run["report"]["measurements_are_approximate"] is True
         assert candidate["raw_image"]["session_id"] == session["id"]
         assert candidate["raw_image"]["generation_id"] == snapshot["id"]
         assert candidate["raw_image"]["candidate_id"] == candidate["id"]
@@ -123,6 +130,13 @@ def test_batch_arrival_processes_each_candidate_and_exposes_snapshots(tmp_path):
         assert all(artifact["session_id"] == session["id"] for artifact in run["artifacts"])
         assert all(artifact["generation_id"] == snapshot["id"] for artifact in run["artifacts"])
         assert all(artifact["candidate_id"] == candidate["id"] for artifact in run["artifacts"])
+        for artifact in run["artifacts"]:
+            downloaded = client.get(artifact["download_url"])
+            assert downloaded.status_code == 200
+            assert len(downloaded.content) == artifact["size_bytes"]
+            assert hashlib.sha256(downloaded.content).hexdigest() == artifact["sha256"]
+            assert downloaded.headers["content-type"] == artifact["content_type"]
+            assert downloaded.headers["x-content-type-options"] == "nosniff"
 
 
 def test_one_candidate_failure_does_not_hide_other_results(tmp_path, monkeypatch):
@@ -157,7 +171,72 @@ def test_one_candidate_failure_does_not_hide_other_results(tmp_path, monkeypatch
     failed = generation["candidates"][1]["processing_runs"][0]
     assert failed["state"] == "failed"
     assert failed["error_code"] == "candidate_processing_failed"
+    assert failed["check_status"] == "check_error"
+    assert failed["diagnostic"]["state"] == "failed"
+    assert failed["findings"]["issues"]
     assert all(generation["candidates"][index]["state"] == "completed" for index in (0, 2))
+
+
+def test_diagnostic_is_published_with_text_findings_when_report_has_issues(tmp_path, monkeypatch):
+    import shapejourney.generation_service as generation_service
+
+    original_process = generation_service.process_candidate
+
+    def add_issue(*args, **kwargs):
+        processed = original_process(*args, **kwargs)
+        processed.report["issues"].append("Simulated technical check issue")
+        processed.report["check_status"] = "failed"
+        processed.report["status"] = "failed"
+        processed.report["passed"] = False
+        return processed
+
+    monkeypatch.setattr(generation_service, "process_candidate", add_issue)
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=FakeImageProvider(store, [candidate_image()]),
+    ))
+    session = approved_session(client)
+
+    accepted = start_generation(client, session["id"], candidate_count=1)
+    run = client.get(f"/api/v1/generations/{accepted.json()['id']}").json()["candidates"][0][
+        "processing_runs"
+    ][0]
+
+    assert run["check_status"] == "failed"
+    assert run["diagnostic"]["state"] == "available"
+    assert run["diagnostic"]["artifact"]["run_id"] == run["id"]
+    assert "Simulated technical check issue" in run["findings"]["issues"]
+
+
+def test_diagnostic_failure_has_reason_and_keeps_report_findings(tmp_path, monkeypatch):
+    import shapejourney.pipeline as pipeline
+
+    def fail_diagnostic(*args, **kwargs):
+        raise RuntimeError("simulated diagnostic failure")
+
+    monkeypatch.setattr(pipeline, "create_diagnostic_preview", fail_diagnostic)
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=FakeImageProvider(store, [candidate_image()]),
+    ))
+    session = approved_session(client)
+
+    accepted = start_generation(client, session["id"], candidate_count=1)
+    run = client.get(f"/api/v1/generations/{accepted.json()['id']}").json()["candidates"][0][
+        "processing_runs"
+    ][0]
+
+    assert run["state"] == "completed"
+    assert run["diagnostic"] == {
+        "state": "failed",
+        "reason": "diagnostic_generation_failed",
+        "message": "RuntimeError: simulated diagnostic failure",
+    }
+    assert run["findings"]["warnings"]
+    assert {artifact["kind"] for artifact in run["artifacts"]} >= {"mask", "svg", "preview", "report"}
+    assert "diagnostic" not in {artifact["kind"] for artifact in run["artifacts"]}
 
 
 def test_reprocessing_uses_saved_image_without_provider_call_and_repairs_only_on_request(tmp_path):
@@ -171,6 +250,7 @@ def test_reprocessing_uses_saved_image_without_provider_call_and_repairs_only_on
     candidate = generation["candidates"][0]
     initial_run = candidate["processing_runs"][0]
     assert initial_run["settings"]["close_small_cutouts"] is False
+    assert initial_run["check_status"] == "review_required"
     assert "post_generation_repairs" not in initial_run["report"]
 
     current = client.get(f"/api/v1/sessions/{session['id']}").json()
@@ -220,13 +300,44 @@ def test_artifact_download_rejects_corrupt_content(tmp_path):
     session = approved_session(client)
     generation = start_generation(client, session["id"], candidate_count=1).json()
     candidate = client.get(f"/api/v1/generations/{generation['id']}").json()["candidates"][0]
-    artifact_id = candidate["raw_image"]["id"]
-    (store.database_path.parent / "artifacts" / f"{artifact_id}.bin").write_bytes(b"corrupt")
+    artifact = candidate["raw_image"]
+    (store.database_path.parent / "artifacts" / f"{artifact['id']}.bin").write_bytes(
+        b"x" * artifact["size_bytes"],
+    )
 
-    response = client.get(candidate["raw_image"]["download_url"])
+    response = client.get(artifact["download_url"])
 
     assert response.status_code == 410
     assert response.json()["error"]["code"] == "artifact_corrupt"
+    assert response.json()["error"]["details"]["actual_size_bytes"] == artifact["size_bytes"]
+    assert response.json()["error"]["details"]["actual_sha256"] != artifact["sha256"]
+    refreshed = client.get(f"/api/v1/generations/{generation['id']}").json()["candidates"][0]
+    assert refreshed["raw_image"]["state"] == "corrupt"
+    assert refreshed["raw_image"]["integrity"]["expected_sha256"]
+
+
+def test_missing_diagnostic_artifact_has_snapshot_reason(tmp_path):
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=FakeImageProvider(store, [candidate_image()]),
+    ))
+    session = approved_session(client)
+    generation = start_generation(client, session["id"], candidate_count=1).json()
+    candidate = client.get(f"/api/v1/generations/{generation['id']}").json()["candidates"][0]
+    run = candidate["processing_runs"][0]
+    diagnostic = next(item for item in run["artifacts"] if item["kind"] == "diagnostic")
+    artifact_path = store.database_path.parent / "artifacts" / f"{diagnostic['id']}.bin"
+    artifact_path.unlink()
+
+    response = client.get(diagnostic["download_url"])
+    refreshed = client.get(f"/api/v1/processing-runs/{run['id']}").json()
+
+    assert response.status_code == 410
+    assert response.json()["error"]["code"] == "artifact_missing"
+    assert refreshed["diagnostic"]["state"] == "missing"
+    assert refreshed["diagnostic"]["reason"] == "artifact_file_missing"
+    assert refreshed["diagnostic"]["integrity"]["expected_size_bytes"] > 0
 
 
 def test_unconfigured_provider_does_not_reserve_or_replay_a_generation(tmp_path, monkeypatch):

@@ -8,9 +8,9 @@ revisions, approvals, optimistic concurrency, idempotent request replay, and
 persistent provider-operation state with lookup and cancellation-request
 endpoints. It also provides asynchronous image-batch generation, independent
 local processing runs for received candidates, candidate reprocessing, and
-downloadable run artifacts.
-Refinement and explicit session or artifact deletion are not exposed over HTTP
-yet.
+downloadable run artifacts. Refinement uses the existing chat-model call and
+may return an optional work title without an additional title-only request.
+Explicit session or artifact deletion is not exposed over HTTP yet.
 
 The existing CLI remains available and is not replaced by this API.
 
@@ -34,9 +34,9 @@ that can reach the service can create and modify sessions. Do not publish the
 API port to an untrusted network. Open Plotter currently has no individual
 user accounts; this API does not claim per-user ownership or authorization.
 The API container receives the LiteLLM URL, key, and image-model alias from
-the Compose environment. Image prompts and candidate-generation requests are
-sent to that configured LiteLLM service; generated candidate images are stored
-in the persistent data volume.
+the Compose environment, as well as the refinement-model alias. Refinement
+prompts and image-generation requests are sent to that configured LiteLLM
+service; generated candidate images are stored in the persistent data volume.
 
 The named `shapejourney-data` volume contains the SQLite database at
 `/var/lib/shapejourney/api.sqlite3`. SQLite uses write-ahead logging and full
@@ -130,6 +130,59 @@ Returns that immutable brief revision, its approval state, and its work-title
 status. The ETag is the current session version. Older revisions remain
 readable and retain their own approval state.
 
+### Refine a brief
+
+```http
+POST /api/v1/sessions/{session_id}/refinement
+If-Match: "session-1"
+Idempotency-Key: refine-...
+Content-Type: application/json
+```
+
+Start refinement with an empty body. For a follow-up, send either a textual
+choice/free-text answer or request early completion:
+
+```json
+{"answer":"A. Sitting"}
+```
+
+```json
+{"finish_early":true}
+```
+
+The response is `202 Accepted` with a `Location` for the durable refinement
+operation. Each successful step creates a new immutable, unapproved brief
+revision. The operation's `result_resource_id` identifies the new revision;
+read it to get the updated brief, any pending question and choices, and the
+work-title status. Up to three answers are accepted; after the third answer,
+the service asks the same refinement call to finalize the brief. `finish_early`
+also asks it to finalize. A stale session result is rejected rather than
+overwriting a concurrent brief change.
+
+Each substantive refinement step makes one chat-provider call. The model may
+include a concise title in that same response. Shape Journey does not make a
+separate call only to name the design. Titles over 120 characters, titles
+containing a path or file extension, and missing titles are exposed as
+`unavailable` with a reason; none of these blocks refinement or generation.
+Only Open Plotter chooses and saves the final file name.
+
+An available suggestion is returned as:
+
+```json
+{"work_title":{"state":"available","value":"Sitting Fox"}}
+```
+
+If the response omits a title:
+
+```json
+{"work_title":{"state":"unavailable","reason":"not_provided"}}
+```
+
+The request reserves its operation and idempotency record before contacting
+the provider. Replays do not repeat the call. If the provider result is
+uncertain, the operation remains `outcome_unknown` and is not retried
+automatically.
+
 ### Change a brief
 
 ```http
@@ -154,8 +207,9 @@ Content-Type: application/json
 A successful patch creates a new immutable revision, increments
 `session_version`, and sets the new revision to `not_approved`. It does not
 modify approval or generation associations on older revisions. Only the
-listed brief fields and constraints can be changed. The response contains the
-new session snapshot and ETag.
+listed brief fields and constraints can be changed. The new revision resets
+refinement completion and clears any pending question; its work title starts
+as unavailable. The response contains the new session snapshot and ETag.
 
 ### Approve or reject the current revision
 
@@ -313,9 +367,17 @@ repair and the original SVG is retained.
 GET /api/v1/processing-runs/{run_id}
 ```
 
-Returns the run state, settings, textual `issues` and `warnings` in the report,
-and artifact references. A report with technical issues is still a completed
-processing run; it is not a guarantee of visual quality or cuttability.
+Returns the run state, settings, artifact references, `findings.issues`,
+`findings.warnings`, and a `check_status` of `passed`, `review_required`,
+`failed`, `check_error`, or `pending`. A validation failure is still a
+completed processing run. A processing error before checks complete is
+`check_error` and includes a textual finding.
+
+The run's `diagnostic` is `pending` while processing, `available` with its
+artifact reference when generated, or explicitly `not_generated`/`failed`
+with a reason when unavailable. A diagnostic is retained even when the report
+contains issues. Measurements and colored markings are approximate, not a
+quality, cuttability, or physical-execution guarantee.
 
 ### Download an artifact
 
@@ -324,13 +386,17 @@ GET /api/v1/artifacts/{artifact_id}
 ```
 
 Artifacts are written to a temporary file and atomically renamed before their
-database reference is committed and announced. Responses are downloads with
-their recorded media type. Each artifact reference contains its session,
+database reference is committed and announced. The stored file is read back
+and checked for size and SHA-256 before publication. Each artifact reference
+contains its availability `state`, session,
 generation, candidate and brief-revision IDs, optional processing-run ID, size,
 and SHA-256 digest. The download endpoint checks size and digest before
-returning the bytes. Candidate raw images have no processing-run association;
+returning the bytes. A missing or corrupt file is marked in snapshots and
+returns `410` with integrity details. Candidate raw images have no processing-run association;
 masks, SVGs, previews, diagnostics, and reports are associated with the exact
 candidate and run that created them. Artifact files are limited to 20 MiB.
+SVG responses are attachments with `X-Content-Type-Options: nosniff`; they are
+untrusted data and must still pass Open Plotter's existing SVG import checks.
 
 ## Snapshot example
 
@@ -379,13 +445,13 @@ candidate and run that created them. Artifact files are limited to 20 MiB.
 | --- | --- |
 | `400` | `idempotency_key_required`, `invalid_precondition` |
 | `404` | `session_not_found`, `brief_revision_not_found`, `operation_not_found`, `generation_not_found`, `processing_run_not_found`, `artifact_not_found` |
-| `409` | `approval_already_decided`, `candidate_not_ready`, `generation_state_conflict`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `processing_run_active`, `stale_brief_revision` |
-| `410` | `artifact_missing`, `artifact_corrupt` |
+| `409` | `approval_already_decided`, `candidate_not_ready`, `generation_state_conflict`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `processing_run_active`, `refinement_state_conflict`, `stale_brief_revision` |
+| `410` | `artifact_missing`, `artifact_corrupt` (includes expected/actual integrity details) |
 | `412` | `precondition_failed` |
 | `413` | `request_too_large` |
-| `422` | `invalid_request`, `invalid_brief`, `invalid_candidate_count`, `invalid_dimensions`, `invalid_processing_settings` |
-| `503` | `image_provider_unavailable` |
+| `422` | `invalid_request`, `invalid_brief`, `invalid_candidate_count`, `invalid_dimensions`, `invalid_processing_settings`, `invalid_refinement_answer`, `invalid_refinement_request` |
+| `503` | `image_provider_unavailable`, `refinement_provider_unavailable` |
 | `428` | `precondition_required` |
 
-This API still does not expose refinement or deletion. Keep the manual SVG
-workflow available when the optional service is disabled or unavailable.
+This API still does not expose deletion. Keep the manual SVG workflow
+available when the optional service is disabled or unavailable.

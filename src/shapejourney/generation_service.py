@@ -242,14 +242,22 @@ class GenerationService:
         if len(content) > _MAX_ARTIFACT_BYTES:
             raise ValueError("The processing artifact exceeds the size limit.")
         artifact_id = uuid.uuid4().hex
-        self.artifacts.write(artifact_id, content)
+        digest = sha256(content).hexdigest()
+        path = self.artifacts.write(artifact_id, content)
+        stored_content = path.read_bytes()
+        if (
+            len(stored_content) != len(content)
+            or sha256(stored_content).hexdigest() != digest
+        ):
+            path.unlink(missing_ok=True)
+            raise OSError("The stored artifact failed its size or SHA-256 verification.")
         content_type = _ARTIFACT_FORMATS[kind]
         return {
             "id": artifact_id,
             "kind": kind,
             "content_type": content_type,
             "size_bytes": len(content),
-            "sha256": sha256(content).hexdigest(),
+            "sha256": digest,
             "relative_path": f"{artifact_id}.bin",
             "session_id": session_id,
             "generation_id": generation_id,

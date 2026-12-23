@@ -24,6 +24,8 @@ from .api_store import (
     OperationNotFound,
     OperationStateConflict,
     ProcessingRunActive,
+    RefinementProviderUnavailable,
+    RefinementStateConflict,
     SQLiteStore,
     SessionNotFound,
     StaleOperation,
@@ -34,14 +36,23 @@ from .api_store import (
 from .artifact_storage import ArtifactStorage
 from .brief import Constraints, DesignBrief, validate_brief
 from .generation_service import GenerationService
-from .providers import ImageProvider, LiteLLMProvider
+from .providers import ImageProvider, LiteLLMChatProvider, LiteLLMProvider
+from .refinement import ChatProvider
+from .refinement_service import RefinementService
 
 
 class APIError(Exception):
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        details: dict[str, object] | None = None,
+    ) -> None:
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.details = details
 
 
 class RequestBodyLimitMiddleware:
@@ -247,7 +258,10 @@ def _apply_changes(current: dict[str, object], value: object) -> DesignBrief:
         constraints.update(constraint_changes)
         merged["constraints"] = constraints
     refinement = dict(merged.get("refinement", {}))
+    refinement["completed"] = False
     refinement["user_approved"] = False
+    refinement.pop("pending_question", None)
+    refinement.pop("pending_choices", None)
     merged["refinement"] = refinement
     return _brief_from_dict(merged)
 
@@ -277,6 +291,26 @@ def _configured_image_provider() -> ImageProvider:
         ) from exc
 
 
+def _configured_refinement_provider() -> tuple[ChatProvider, str]:
+    base_url = os.environ.get("LITELLM_BASE_URL", "").strip()
+    api_key = os.environ.get("LITELLM_API_KEY", "").strip()
+    model = os.environ.get("LITELLM_REFINEMENT_MODEL", "").strip()
+    if not base_url or not api_key or not model:
+        raise APIError(
+            503,
+            "refinement_provider_unavailable",
+            "Refinement is not configured for this service.",
+        )
+    try:
+        return LiteLLMChatProvider(base_url, api_key, model), model
+    except ValueError as exc:
+        raise APIError(
+            503,
+            "refinement_provider_unavailable",
+            "The configured refinement provider is invalid.",
+        ) from exc
+
+
 def _positive_processing_setting(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise APIError(422, "invalid_processing_settings", f"{name} must be a finite positive number.")
@@ -297,6 +331,7 @@ def create_app(
     store: SQLiteStore | None = None,
     image_provider: ImageProvider | None = None,
     artifact_storage: ArtifactStorage | None = None,
+    chat_provider: ChatProvider | None = None,
 ) -> FastAPI:
     if store is None:
         data_dir = Path(os.environ.get(
@@ -315,12 +350,16 @@ def create_app(
     app.state.store = store
     app.state.artifact_storage = artifact_storage
     app.state.image_provider = image_provider
+    app.state.chat_provider = chat_provider
 
     @app.exception_handler(APIError)
     async def handle_api_error(_: Request, exc: APIError) -> JSONResponse:
+        error: dict[str, object] = {"code": exc.code, "message": exc.message}
+        if exc.details is not None:
+            error["details"] = exc.details
         return JSONResponse(
             status_code=exc.status_code,
-            content={"error": {"code": exc.code, "message": exc.message}},
+            content={"error": error},
         )
 
     @app.exception_handler(IdempotencyConflict)
@@ -441,6 +480,36 @@ def create_app(
             },
         )
 
+    @app.exception_handler(RefinementProviderUnavailable)
+    async def handle_refinement_provider_unavailable(
+        _: Request,
+        __: RefinementProviderUnavailable,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "code": "refinement_provider_unavailable",
+                    "message": "Refinement is not configured for this service.",
+                }
+            },
+        )
+
+    @app.exception_handler(RefinementStateConflict)
+    async def handle_refinement_state_conflict(
+        _: Request,
+        __: RefinementStateConflict,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "refinement_state_conflict",
+                    "message": "The current brief does not allow another refinement step.",
+                }
+            },
+        )
+
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(
@@ -524,6 +593,86 @@ def create_app(
         _set_etag(response, "session", int(result["session_version"]))
         response.headers["Cache-Control"] = "no-store"
         return result
+
+    @app.post("/api/v1/sessions/{session_id}/refinement")
+    def refine_session(
+        session_id: str,
+        body: dict[str, object],
+        background_tasks: BackgroundTasks,
+        response: Response,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "session")
+        unexpected = set(body) - {"answer", "finish_early"}
+        if unexpected:
+            raise APIError(422, "invalid_request", f"Unexpected field: {sorted(unexpected)[0]}.")
+        answer = body.get("answer")
+        if answer is not None:
+            if not isinstance(answer, str) or not answer.strip() or len(answer) > 2000:
+                raise APIError(422, "invalid_refinement_answer", "answer must contain 1 to 2000 characters.")
+            answer = answer.strip()
+        finish_early = body.get("finish_early", False)
+        if not isinstance(finish_early, bool):
+            raise APIError(422, "invalid_refinement_request", "finish_early must be a boolean.")
+        if answer is not None and finish_early:
+            raise APIError(
+                422,
+                "invalid_refinement_request",
+                "Provide either answer or finish_early, not both.",
+            )
+
+        provider = chat_provider
+        model: str | None = None
+        if provider is None:
+            try:
+                provider, model = _configured_refinement_provider()
+            except APIError:
+                provider = None
+        else:
+            provider_model = getattr(provider, "model", None)
+            model = provider_model if isinstance(provider_model, str) else None
+
+        target = f"/api/v1/sessions/{session_id}/refinement"
+        fingerprint = _fingerprint("POST", target, body, if_match)
+        result, replayed = store.reserve_refinement(
+            key,
+            target,
+            fingerprint,
+            session_id,
+            expected_version,
+            answer,
+            finish_early,
+            provider_available=provider is not None,
+        )
+        operation_id = result.body.get("operation_id")
+        revision = result.body.get("base_brief_revision")
+        if not isinstance(operation_id, str) or not isinstance(revision, int):
+            raise RuntimeError("The refinement reservation omitted its operation or revision ID.")
+        if not replayed:
+            if provider is None:
+                raise RefinementProviderUnavailable
+            brief_snapshot = store.get_brief_revision(session_id, revision)
+            if brief_snapshot is None:
+                raise RuntimeError("The refinement brief revision disappeared after reservation.")
+            background_tasks.add_task(
+                RefinementService(store, provider, model).run_step,
+                operation_id,
+                session_id,
+                revision,
+                expected_version,
+                brief_snapshot,
+                answer,
+                finish_early,
+            )
+        _set_etag(response, "operation", int(result.body["operation_version"]))
+        response.headers["Location"] = f"/api/v1/operations/{operation_id}"
+        return JSONResponse(
+            status_code=result.status_code,
+            content=result.body,
+            headers=response.headers,
+        )
 
     @app.patch("/api/v1/sessions/{session_id}/brief")
     def patch_brief(
@@ -802,13 +951,51 @@ def create_app(
         except ValueError as exc:
             raise APIError(404, "artifact_not_found", "The artifact does not exist.") from exc
         if not path.is_file():
-            raise APIError(410, "artifact_missing", "The artifact file is unavailable.")
+            integrity = {
+                "expected_size_bytes": artifact["size_bytes"],
+                "actual_size_bytes": None,
+                "expected_sha256": artifact["sha256"],
+                "actual_sha256": None,
+            }
+            store.set_artifact_availability(artifact_id, "missing", integrity)
+            raise APIError(
+                410,
+                "artifact_missing",
+                "The artifact file is unavailable.",
+                integrity,
+            )
+        actual_size = path.stat().st_size
+        if actual_size != artifact["size_bytes"]:
+            integrity = {
+                "expected_size_bytes": artifact["size_bytes"],
+                "actual_size_bytes": actual_size,
+                "expected_sha256": artifact["sha256"],
+                "actual_sha256": None,
+            }
+            store.set_artifact_availability(artifact_id, "corrupt", integrity)
+            raise APIError(
+                410,
+                "artifact_corrupt",
+                "The artifact failed its integrity check.",
+                integrity,
+            )
         content = path.read_bytes()
-        if (
-            len(content) != artifact["size_bytes"]
-            or hashlib.sha256(content).hexdigest() != artifact["sha256"]
-        ):
-            raise APIError(410, "artifact_corrupt", "The artifact failed its integrity check.")
+        actual_digest = hashlib.sha256(content).hexdigest()
+        if actual_digest != artifact["sha256"]:
+            integrity = {
+                "expected_size_bytes": artifact["size_bytes"],
+                "actual_size_bytes": len(content),
+                "expected_sha256": artifact["sha256"],
+                "actual_sha256": actual_digest,
+            }
+            store.set_artifact_availability(artifact_id, "corrupt", integrity)
+            raise APIError(
+                410,
+                "artifact_corrupt",
+                "The artifact failed its integrity check.",
+                integrity,
+            )
+        store.set_artifact_availability(artifact_id, "available")
         extension = {
             "raw_image": ".png",
             "mask": ".png",
@@ -824,6 +1011,7 @@ def create_app(
             headers={
                 "Cache-Control": "no-store",
                 "Content-Disposition": f'attachment; filename="{artifact_id}{extension}"',
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
