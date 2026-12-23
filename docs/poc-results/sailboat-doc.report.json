@@ -19,6 +19,8 @@
     "Possible small detail or thin connection below 1 mm; inspect manually",
     "Visual recognition, SVG self-intersections and overlapping cut lines require manual review"
   ],
+  "original_svg": "sailboat-doc.orig.svg",
+  "post_generation_repairs": [],
   "selected_candidate": 1,
   "candidates": [
     {

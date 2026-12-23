@@ -30,6 +30,9 @@ Potrace vectorization
 Plotter validation and optimization
   |
   v
+Optional user review and finding acceptance
+  |
+  v
 SVG + preview + report
 ```
 
@@ -127,14 +130,65 @@ Validation combines technical checks with generated previews:
 A vision model or the user can assess recognizability and aesthetics.
 This assessment is separate from deterministic validation.
 
+### Optional findings review
+
+After validation, the user may optionally review the preview and its findings
+before proceeding. The experimental CLI offers a single decision to accept all
+eligible findings for the current result; a future UI may let the user accept
+or address findings individually, generate a new candidate, or stop. This is
+an explicit per-design decision; acceptance must never silently change the
+geometry or suppress a finding.
+
+Findings should have stable identifiers and a disposition that distinguishes
+non-overridable artifact-integrity failures (for example, malformed SVG or
+open paths) from acknowledgeable design constraints and manufacturing
+warnings (for example, disconnected components or small cutouts). Acceptance
+can allow the user to proceed with acknowledgeable findings, but must not
+change the validation result to "passed". The report records the original
+findings, which ones were accepted, and the user's decision. The CLI prototype
+records the original finding messages; integrity failures remain blocking.
+The UI must make clear that acceptance does not guarantee cutability or
+override downstream equipment requirements.
+
+This step is optional: CLI use without `--review-findings` and MCP use retain
+their current validation behavior. Without an explicit user decision, findings
+remain unaccepted.
+
+### Optional post-generation correction
+
+The first supported correction is limited to internal cutouts below the
+configured minimum size. The user must explicitly request it with
+`--close-small-cutouts`; only those cutouts are filled before vectorization,
+their measured sizes are recorded in the report and settings, and the
+uncorrected SVG is retained as `*.orig.svg`. The diagnostic preview and
+validation report are generated from the corrected mask.
+
+No other finding is automatically repaired. Thin details or connections,
+disconnected components, and visual or vector-geometry concerns remain
+visible for later manual correction or candidate regeneration. The repair
+must not silently lower the configured minimum or alter other geometry.
+
 ### Export
 
 V1 export consists of:
 
 - SVG cut paths;
 - PNG preview;
+- annotated diagnostic preview with approximate locations for localizable findings;
 - JSON design brief and settings;
 - JSON validation report.
+
+When findings are accepted, the report also records the acceptance separately
+from validation, so downstream consumers can distinguish a technically
+passing design from one the user chose to use with known findings.
+
+#### MAMA POC walkthrough
+
+The MAMA reference has four components and originally contained a 0.234 mm
+cutout. Running with `--close-small-cutouts` closes only that cutout, retains
+the original as [MAMA original SVG](poc-results/mama-doc.orig.svg), and leaves
+the four-component failure and other manual-review warnings visible. The
+default command behavior is unchanged.
 
 ## MCP tool boundary
 

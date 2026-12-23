@@ -13,6 +13,12 @@ from .providers import FileProvider, ImageProvider, LiteLLMChatProvider, LiteLLM
 from .refinement import refine_step
 
 
+_ACCEPTABLE_ISSUE_PREFIXES = (
+    "Expected one connected component; found ",
+    "Internal cutouts are not allowed by the brief; found ",
+)
+
+
 def positive_float(value: str) -> float:
     number = float(value)
     if not math.isfinite(number) or number <= 0:
@@ -44,6 +50,14 @@ def build_parser() -> argparse.ArgumentParser:
     generate_parser.add_argument("--threshold", type=int, default=128)
     generate_parser.add_argument("--min-detail-mm", type=positive_float, default=1.0)
     generate_parser.add_argument("--min-cutout-mm", type=positive_float, default=1.0)
+    generate_parser.add_argument(
+        "--close-small-cutouts", action="store_true",
+        help="Close internal cutouts below --min-cutout-mm; leave other findings unchanged",
+    )
+    generate_parser.add_argument(
+        "--review-findings", action="store_true",
+        help="Interactively review and optionally accept non-integrity findings",
+    )
     return parser
 
 
@@ -121,6 +135,8 @@ def _refine(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 def _generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.output.suffix.lower() != ".svg":
         parser.error("--output must be an SVG filename")
+    if args.review_findings and not sys.stdin.isatty():
+        parser.error("--review-findings requires an interactive terminal")
     if not 0 <= args.threshold <= 255:
         parser.error("--threshold must be between 0 and 255")
     if args.brief:
@@ -148,11 +164,67 @@ def _generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         provider_name = "litellm"
     report = generate(
         brief, provider, args.output, count, args.threshold, args.min_detail_mm,
-        args.min_cutout_mm, provider_name, model,
+        args.min_cutout_mm, provider_name, model, args.close_small_cutouts,
     )
+    if args.review_findings:
+        print(f"Preview: {args.output.with_suffix('.preview.png')}")
+        print(f"Diagnostic preview: {args.output.with_suffix('.diagnostic.png')}")
+        print(json.dumps({"status": report["status"], "issues": report["issues"],
+                          "warnings": report["warnings"]}, indent=2))
+        blocking_issues = [
+            issue for issue in report["issues"]
+            if not issue.startswith(_ACCEPTABLE_ISSUE_PREFIXES)
+        ]
+        if blocking_issues:
+            report["user_decision"] = {
+                "decision": "blocked",
+                "accepted_issues": [],
+                "accepted_warnings": [],
+            }
+            print("These artifact-integrity findings cannot be accepted:")
+            for issue in blocking_issues:
+                print(f"- {issue}")
+            result = 1
+        else:
+            while True:
+                try:
+                    answer = input("Keep this design with these findings? [y/n] ").strip().casefold()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nReview cancelled; findings were not accepted.", file=sys.stderr)
+                    report["user_decision"] = {
+                        "decision": "cancelled",
+                        "accepted_issues": [],
+                        "accepted_warnings": [],
+                    }
+                    result = 1
+                    break
+                if answer in {"y", "yes", "j", "ja"}:
+                    report["user_decision"] = {
+                        "decision": "accepted_with_findings",
+                        "accepted_issues": report["issues"],
+                        "accepted_warnings": report["warnings"],
+                    }
+                    result = 0
+                    break
+                if answer in {"n", "no", "nein"}:
+                    report["user_decision"] = {
+                        "decision": "declined",
+                        "accepted_issues": [],
+                        "accepted_warnings": [],
+                    }
+                    result = 1
+                    break
+                print("Please answer y or n.")
+        report_path = args.output.with_suffix(".report.json")
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    else:
+        result = 0 if report["passed"] else 1
     print(json.dumps({"output": str(args.output), "status": report["status"],
-                      "issues": report["issues"], "warnings": report["warnings"]}, indent=2))
-    return 0 if report["passed"] else 1
+                      "issues": report["issues"], "warnings": report["warnings"],
+                      "preview": str(args.output.with_suffix(".preview.png")),
+                      "diagnostic_preview": str(args.output.with_suffix(".diagnostic.png")),
+                      "user_decision": report.get("user_decision")}, indent=2))
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

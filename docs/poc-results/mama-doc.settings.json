@@ -9,5 +9,6 @@
     "opttolerance": 0.2
   },
   "min_detail_mm": 1.0,
-  "min_cutout_mm": 1.0
+  "min_cutout_mm": 1.0,
+  "close_undersized_cutouts": true
 }
