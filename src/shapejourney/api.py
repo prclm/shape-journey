@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,24 +12,29 @@ import re
 import sqlite3
 import uuid
 
-from fastapi import BackgroundTasks, FastAPI, Header, Request, Response
+from fastapi import BackgroundTasks, Body, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .api_store import (
+    ArtifactNotFound,
     CandidateNotReady,
+    DeletionConflict,
     GenerationStateConflict,
     ImageProviderUnavailable,
     IdempotencyConflict,
     IdempotencyExpired,
+    IdempotencyResourceDeleted,
     OperationNotFound,
     OperationStateConflict,
     ProcessingRunActive,
+    ProviderOutcomeNotUnknown,
     RefinementProviderUnavailable,
     RefinementStateConflict,
     SQLiteStore,
     SessionNotFound,
+    SessionDeleting,
     StaleOperation,
     StaleSession,
     StoredResponse,
@@ -36,6 +43,7 @@ from .api_store import (
 from .artifact_storage import ArtifactStorage
 from .brief import Constraints, DesignBrief, validate_brief
 from .generation_service import GenerationService
+from .deletion_service import DeletionService
 from .providers import ImageProvider, LiteLLMChatProvider, LiteLLMProvider
 from .refinement import ChatProvider
 from .refinement_service import RefinementService
@@ -340,15 +348,36 @@ def create_app(
         ))
         store = SQLiteStore(data_dir / "api.sqlite3")
     artifact_storage = artifact_storage or ArtifactStorage(store.database_path.parent / "artifacts")
+    deletion_service = DeletionService(store, artifact_storage)
+
+    async def maintenance_loop() -> None:
+        while True:
+            await asyncio.sleep(24 * 60 * 60)
+            await asyncio.to_thread(deletion_service.run_maintenance)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await asyncio.to_thread(deletion_service.run_maintenance)
+        task = asyncio.create_task(maintenance_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     app = FastAPI(
         title="Shape Journey API",
         version="1.0.0",
         description="Private API for Shape Journey sessions and immutable brief revisions.",
+        lifespan=lifespan,
     )
     app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_048_576)
     app.state.store = store
     app.state.artifact_storage = artifact_storage
+    app.state.deletion_service = deletion_service
     app.state.image_provider = image_provider
     app.state.chat_provider = chat_provider
 
@@ -386,6 +415,21 @@ def create_app(
             },
         )
 
+    @app.exception_handler(IdempotencyResourceDeleted)
+    async def handle_idempotency_resource_deleted(
+        _: Request,
+        __: IdempotencyResourceDeleted,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=410,
+            content={
+                "error": {
+                    "code": "idempotency_resource_deleted",
+                    "message": "The resource created or changed by this request was deleted.",
+                }
+            },
+        )
+
     @app.exception_handler(OperationNotFound)
     async def handle_operation_not_found(_: Request, __: OperationNotFound) -> JSONResponse:
         return JSONResponse(
@@ -412,11 +456,57 @@ def create_app(
             content={"error": {"code": "precondition_failed", "message": "The operation snapshot is stale."}},
         )
 
+    @app.exception_handler(ProviderOutcomeNotUnknown)
+    async def handle_provider_outcome_not_unknown(
+        _: Request,
+        __: ProviderOutcomeNotUnknown,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "operation_outcome_not_unknown",
+                    "message": "Only an operation with an uncertain provider outcome can be resolved.",
+                }
+            },
+        )
+
     @app.exception_handler(SessionNotFound)
     async def handle_session_not_found(_: Request, __: SessionNotFound) -> JSONResponse:
         return JSONResponse(
             status_code=404,
             content={"error": {"code": "session_not_found", "message": "The session does not exist."}},
+        )
+
+    @app.exception_handler(ArtifactNotFound)
+    async def handle_artifact_not_found(_: Request, __: ArtifactNotFound) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "artifact_not_found", "message": "The artifact does not exist."}},
+        )
+
+    @app.exception_handler(SessionDeleting)
+    async def handle_session_deleting(_: Request, __: SessionDeleting) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "session_deleting",
+                    "message": "The session no longer accepts new work because deletion was requested.",
+                }
+            },
+        )
+
+    @app.exception_handler(DeletionConflict)
+    async def handle_deletion_conflict(_: Request, __: DeletionConflict) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "deletion_conflict",
+                    "message": "A deletion operation for this resource is already active or cannot be resumed.",
+                }
+            },
         )
 
     @app.exception_handler(StaleSession)
@@ -579,9 +669,38 @@ def create_app(
     def get_session(session_id: str, response: Response) -> dict[str, object]:
         snapshot = store.get_session(session_id)
         if snapshot is None:
+            if store.is_deleted_resource("session", session_id):
+                raise APIError(410, "session_deleted", "The session was deleted.")
             raise APIError(404, "session_not_found", "The session does not exist.")
         _set_etag(response, "session", int(snapshot["session_version"]))
         return snapshot
+
+    @app.delete("/api/v1/sessions/{session_id}")
+    def delete_session(
+        session_id: str,
+        background_tasks: BackgroundTasks,
+        response: Response,
+        body: dict[str, object] = Body(default={}),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        if body:
+            raise APIError(422, "invalid_request", "Session deletion does not accept a request body.")
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "session")
+        target = f"/api/v1/sessions/{session_id}"
+        fingerprint = _fingerprint("DELETE", target, {}, if_match)
+        result, replayed = store.reserve_session_deletion(
+            key, target, fingerprint, session_id, expected_version,
+        )
+        deletion_id = result.body.get("id")
+        if not isinstance(deletion_id, str):
+            raise RuntimeError("The session deletion reservation omitted its ID.")
+        if not replayed:
+            background_tasks.add_task(deletion_service.run_deletion, deletion_id)
+        _set_etag(response, "deletion", int(result.body["operation_version"]))
+        response.headers["Location"] = f"/api/v1/deletion-operations/{deletion_id}"
+        return JSONResponse(status_code=result.status_code, content=result.body, headers=response.headers)
 
     @app.get("/api/v1/sessions/{session_id}/brief-revisions/{revision}")
     def get_brief_revision(
@@ -589,6 +708,8 @@ def create_app(
     ) -> dict[str, object]:
         result = store.get_brief_revision(session_id, revision)
         if result is None:
+            if store.is_deleted_resource("session", session_id):
+                raise APIError(410, "session_deleted", "The session was deleted.")
             raise APIError(404, "brief_revision_not_found", "The brief revision does not exist.")
         _set_etag(response, "session", int(result["session_version"]))
         response.headers["Cache-Control"] = "no-store"
@@ -657,7 +778,7 @@ def create_app(
             if brief_snapshot is None:
                 raise RuntimeError("The refinement brief revision disappeared after reservation.")
             background_tasks.add_task(
-                RefinementService(store, provider, model).run_step,
+                RefinementService(store, provider, model, deletion_service).run_step,
                 operation_id,
                 session_id,
                 revision,
@@ -695,6 +816,8 @@ def create_app(
             ).fetchone()
             if session is None:
                 raise APIError(404, "session_not_found", "The session does not exist.")
+            if session["deletion_state"] != "active":
+                raise APIError(409, "session_deleting", "The session is being deleted.")
             if session["session_version"] != expected_version:
                 raise APIError(412, "precondition_failed", "The session snapshot is stale.")
             current = connection.execute(
@@ -761,6 +884,8 @@ def create_app(
             ).fetchone()
             if session is None:
                 raise APIError(404, "session_not_found", "The session does not exist.")
+            if session["deletion_state"] != "active":
+                raise APIError(409, "session_deleting", "The session is being deleted.")
             if session["session_version"] != expected_version:
                 raise APIError(412, "precondition_failed", "The session snapshot is stale.")
             if session["current_revision"] != revision:
@@ -861,7 +986,7 @@ def create_app(
             if provider is None:
                 raise ImageProviderUnavailable
             background_tasks.add_task(
-                GenerationService(store, artifact_storage, provider).run_generation,
+                GenerationService(store, artifact_storage, provider, deletion_service).run_generation,
                 generation_id,
             )
         _set_etag(response, "session", int(result.body["session_version"]))
@@ -876,6 +1001,8 @@ def create_app(
     def get_generation(generation_id: str, response: Response) -> dict[str, object]:
         generation = store.get_generation(generation_id)
         if generation is None:
+            if store.is_deleted_resource("generation", generation_id):
+                raise APIError(410, "generation_deleted", "The generation was deleted with its session.")
             raise APIError(404, "generation_not_found", "The generation does not exist.")
         _set_etag(response, "session", int(generation["session_version"]))
         return generation
@@ -891,6 +1018,11 @@ def create_app(
     ) -> JSONResponse:
         key = _required_idempotency_key(idempotency_key)
         expected_version = _required_match(if_match, "session")
+        if (
+            store.get_candidate_reference(candidate_id) is None
+            and store.is_deleted_resource("candidate", candidate_id)
+        ):
+            raise APIError(410, "candidate_deleted", "The candidate was deleted with its session.")
         allowed = {"close_small_cutouts", "threshold", "min_detail_mm", "min_cutout_mm"}
         unexpected = set(body) - allowed
         if unexpected:
@@ -922,7 +1054,7 @@ def create_app(
             raise RuntimeError("The processing-run reservation omitted its ID.")
         if not replayed:
             background_tasks.add_task(
-                GenerationService(store, artifact_storage, image_provider).run_processing,
+                GenerationService(store, artifact_storage, image_provider, deletion_service).run_processing,
                 run_id,
             )
         _set_etag(response, "session", int(result.body["session_version"]))
@@ -937,6 +1069,8 @@ def create_app(
     def get_processing_run(run_id: str, response: Response) -> dict[str, object]:
         run = store.get_processing_run(run_id)
         if run is None:
+            if store.is_deleted_resource("processing_run", run_id):
+                raise APIError(410, "processing_run_deleted", "The processing run was deleted with its session.")
             raise APIError(404, "processing_run_not_found", "The processing run does not exist.")
         _set_etag(response, "session", int(run["session_version"]))
         return run
@@ -945,12 +1079,22 @@ def create_app(
     def get_artifact(artifact_id: str) -> Response:
         artifact = store.get_artifact(artifact_id)
         if artifact is None:
+            if store.is_deleted_resource("artifact", artifact_id):
+                raise APIError(410, "artifact_deleted", "The artifact was deleted.")
             raise APIError(404, "artifact_not_found", "The artifact does not exist.")
+        if artifact["state"] == "deleting":
+            raise APIError(409, "artifact_deleting", "The artifact is being deleted.")
+        if artifact["state"] == "deleted":
+            raise APIError(410, "artifact_deleted", "The artifact was deleted.")
         try:
             path = artifact_storage.path(artifact_id)
         except ValueError as exc:
             raise APIError(404, "artifact_not_found", "The artifact does not exist.") from exc
-        if not path.is_file():
+        try:
+            actual_size = path.stat().st_size
+        except FileNotFoundError:
+            actual_size = None
+        if actual_size is None:
             integrity = {
                 "expected_size_bytes": artifact["size_bytes"],
                 "actual_size_bytes": None,
@@ -958,13 +1102,7 @@ def create_app(
                 "actual_sha256": None,
             }
             store.set_artifact_availability(artifact_id, "missing", integrity)
-            raise APIError(
-                410,
-                "artifact_missing",
-                "The artifact file is unavailable.",
-                integrity,
-            )
-        actual_size = path.stat().st_size
+            raise APIError(410, "artifact_missing", "The artifact file is unavailable.", integrity)
         if actual_size != artifact["size_bytes"]:
             integrity = {
                 "expected_size_bytes": artifact["size_bytes"],
@@ -979,7 +1117,17 @@ def create_app(
                 "The artifact failed its integrity check.",
                 integrity,
             )
-        content = path.read_bytes()
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError:
+            integrity = {
+                "expected_size_bytes": artifact["size_bytes"],
+                "actual_size_bytes": None,
+                "expected_sha256": artifact["sha256"],
+                "actual_sha256": None,
+            }
+            store.set_artifact_availability(artifact_id, "missing", integrity)
+            raise APIError(410, "artifact_missing", "The artifact file is unavailable.", integrity)
         actual_digest = hashlib.sha256(content).hexdigest()
         if actual_digest != artifact["sha256"]:
             integrity = {
@@ -1014,6 +1162,41 @@ def create_app(
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    @app.delete("/api/v1/artifacts/{artifact_id}")
+    def delete_artifact(
+        artifact_id: str,
+        background_tasks: BackgroundTasks,
+        response: Response,
+        body: dict[str, object] = Body(default={}),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        if body:
+            raise APIError(422, "invalid_request", "Artifact deletion does not accept a request body.")
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "session")
+        target = f"/api/v1/artifacts/{artifact_id}"
+        fingerprint = _fingerprint("DELETE", target, {}, if_match)
+        result, replayed = store.reserve_artifact_deletion(
+            key, target, fingerprint, artifact_id, expected_version,
+        )
+        deletion_id = result.body.get("id")
+        if not isinstance(deletion_id, str):
+            raise RuntimeError("The artifact deletion reservation omitted its ID.")
+        if not replayed:
+            background_tasks.add_task(deletion_service.run_deletion, deletion_id)
+        _set_etag(response, "deletion", int(result.body["operation_version"]))
+        response.headers["Location"] = f"/api/v1/deletion-operations/{deletion_id}"
+        return JSONResponse(status_code=result.status_code, content=result.body, headers=response.headers)
+
+    @app.get("/api/v1/deletion-operations/{deletion_id}")
+    def get_deletion_operation(deletion_id: str, response: Response) -> dict[str, object]:
+        deletion = store.get_deletion_operation(deletion_id)
+        if deletion is None:
+            raise APIError(404, "deletion_operation_not_found", "The deletion operation does not exist.")
+        _set_etag(response, "deletion", int(deletion["operation_version"]))
+        return deletion
 
     @app.post("/api/v1/requests/lookup")
     def lookup_request(body: dict[str, object]) -> dict[str, object]:
@@ -1053,6 +1236,41 @@ def create_app(
             )
 
         result, _ = store.execute_idempotently(key, "POST", target, fingerprint, mutation)
+        _set_etag(response, "operation", int(result.body["operation_version"]))
+        return JSONResponse(status_code=result.status_code, content=result.body, headers=response.headers)
+
+    @app.post("/api/v1/operations/{operation_id}/resolution")
+    def resolve_operation(
+        operation_id: str,
+        body: dict[str, object],
+        background_tasks: BackgroundTasks,
+        response: Response,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "operation")
+        if set(body) != {"outcome"} or body.get("outcome") not in {"completed", "not_executed"}:
+            raise APIError(
+                422,
+                "invalid_outcome_resolution",
+                "outcome must be either 'completed' or 'not_executed'.",
+            )
+        target = f"/api/v1/operations/{operation_id}/resolution"
+        fingerprint = _fingerprint("POST", target, body, if_match)
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            operation = store.resolve_unknown_operation(
+                connection,
+                operation_id,
+                expected_version,
+                str(body["outcome"]),
+            )
+            return StoredResponse(200, operation, operation_id)
+
+        result, _ = store.execute_idempotently(key, "POST", target, fingerprint, mutation)
+        for deletion_id in store.list_pending_deletions():
+            background_tasks.add_task(deletion_service.run_deletion, deletion_id)
         _set_etag(response, "operation", int(result.body["operation_version"]))
         return JSONResponse(status_code=result.status_code, content=result.body, headers=response.headers)
 
