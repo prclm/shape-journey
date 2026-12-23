@@ -4,11 +4,14 @@
 
 The API is an early, versioned foundation for the Open Plotter integration.
 The current implementation provides persistent sessions, immutable brief
-revisions, approvals, optimistic concurrency, and idempotent request replay.
+revisions, approvals, optimistic concurrency, idempotent request replay, and
+persistent provider-operation state with lookup and cancellation-request
+endpoints.
 The persistent data model can pin a generation to the exact approved brief
 revision; the generation HTTP endpoint is not implemented yet.
-Refinement, image generation, candidate processing, artifact delivery, deletion,
-and operation cancellation are not exposed over HTTP yet.
+Refinement, image generation, candidate processing, artifact delivery, and
+deletion are not exposed over HTTP yet. The provider-operation runner is an
+internal foundation and is not connected to a public generation endpoint.
 
 The existing CLI remains available and is not replaced by this API.
 
@@ -61,8 +64,11 @@ Without it, the API stores its database under
   `412 precondition_failed`.
 - `session_version` increases atomically with each visible session change.
 - No paid provider endpoint is available in this API foundation. Future
-  provider endpoints must persist their idempotency record before provider
-  handoff and must not automatically retry an uncertain request.
+  provider endpoints must reserve a durable operation and idempotency record in
+  one transaction before provider handoff and must not automatically retry an
+  uncertain request.
+- Operation snapshots use ETags formatted as `"operation-N"`. Cancellation
+  requests require the current operation ETag and their own idempotency key.
 
 ## Endpoints
 
@@ -181,6 +187,55 @@ Content-Type: application/json
 Lookup is read-only and never starts work. It returns `found` with the
 original target, fingerprint, status, and response; `not_found` when no
 record exists; or `unknown` with `uncertain: true` after the retention period.
+When a request created an operation, lookup also returns its current operation
+snapshot. An expired record is not removed automatically, and replaying its key
+is rejected rather than starting the request again.
+
+### Read an operation
+
+```http
+GET /api/v1/operations/{operation_id}
+```
+
+Returns the durable operation snapshot and its current
+`ETag: "operation-N"`. States are `queued`, `running`, `succeeded`, `failed`,
+`cancelled`, and `outcome_unknown`. A provider rejection is `failed`; a
+connection loss or service restart after possible handoff is
+`outcome_unknown`. That state requires reconciliation and is never retried
+automatically.
+
+### Request operation cancellation
+
+```http
+POST /api/v1/operations/{operation_id}/cancellation
+If-Match: "operation-1"
+Idempotency-Key: cancel-...
+Content-Type: application/json
+```
+
+The body must be `{}`. Cancellation before provider handoff transitions a
+queued operation to `cancelled`, so it cannot be handed off. After handoff,
+the API records `cancellation_requested: true` but does not claim that the
+provider stopped or that charges were avoided. This foundation does not yet
+provide provider-specific cancellation. A stale ETag returns
+`412 precondition_failed`; repeating the same cancellation key replays the
+original response.
+
+### Provider operation durability
+
+The internal operation runner commits the idempotency record and `queued`
+operation atomically before handoff. It then commits the transition to
+`running` before invoking the provider client. Repeated submissions with the
+same key and fingerprint replay the recorded response without invoking the
+provider again; a different fingerprint returns
+`409 idempotency_conflict`.
+
+On service startup, queued operations that have not reached handoff become
+`cancelled`. Operations marked `running` become `outcome_unknown`, because the
+provider may have accepted them before the restart. Neither state is retried
+automatically. Expired idempotency records remain stored and lookup returns
+`unknown`; the current implementation has no record-purge or operation-delete
+path.
 
 ## Snapshot example
 
@@ -228,8 +283,8 @@ record exists; or `unknown` with `uncertain: true` after the retention period.
 | HTTP | Example codes |
 | --- | --- |
 | `400` | `idempotency_key_required`, `invalid_precondition` |
-| `404` | `session_not_found`, `brief_revision_not_found` |
-| `409` | `approval_already_decided`, `idempotency_conflict`, `idempotency_expired`, `stale_brief_revision` |
+| `404` | `session_not_found`, `brief_revision_not_found`, `operation_not_found` |
+| `409` | `approval_already_decided`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `stale_brief_revision` |
 | `412` | `precondition_failed` |
 | `413` | `request_too_large` |
 | `422` | `invalid_request`, `invalid_brief`, `invalid_dimensions` |
