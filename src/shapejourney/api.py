@@ -18,7 +18,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .api_store import (
     IdempotencyConflict,
     IdempotencyExpired,
+    OperationNotFound,
+    OperationStateConflict,
     SQLiteStore,
+    StaleOperation,
     StoredResponse,
     canonical_json,
 )
@@ -292,6 +295,32 @@ def create_app(store: SQLiteStore | None = None) -> FastAPI:
             },
         )
 
+    @app.exception_handler(OperationNotFound)
+    async def handle_operation_not_found(_: Request, __: OperationNotFound) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "operation_not_found", "message": "The operation does not exist."}},
+        )
+
+    @app.exception_handler(OperationStateConflict)
+    async def handle_operation_state_conflict(_: Request, __: OperationStateConflict) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "operation_not_cancellable",
+                    "message": "The operation is terminal and cannot be cancelled.",
+                }
+            },
+        )
+
+    @app.exception_handler(StaleOperation)
+    async def handle_stale_operation(_: Request, __: StaleOperation) -> JSONResponse:
+        return JSONResponse(
+            status_code=412,
+            content={"error": {"code": "precondition_failed", "message": "The operation snapshot is stale."}},
+        )
+
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(
@@ -512,5 +541,39 @@ def create_app(store: SQLiteStore | None = None) -> FastAPI:
             raise APIError(422, "invalid_request", "Provide an idempotency_key string.")
         key = _required_idempotency_key(body["idempotency_key"])
         return store.lookup_idempotency(key)
+
+    @app.get("/api/v1/operations/{operation_id}")
+    def get_operation(operation_id: str, response: Response) -> dict[str, object]:
+        operation = store.get_operation(operation_id)
+        if operation is None:
+            raise APIError(404, "operation_not_found", "The operation does not exist.")
+        _set_etag(response, "operation", int(operation["operation_version"]))
+        return operation
+
+    @app.post("/api/v1/operations/{operation_id}/cancellation")
+    def cancel_operation(
+        operation_id: str,
+        body: dict[str, object],
+        response: Response,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "operation")
+        if body:
+            raise APIError(422, "invalid_request", "Cancellation requests do not accept a request body.")
+        target = f"/api/v1/operations/{operation_id}/cancellation"
+        fingerprint = _fingerprint("POST", target, body, if_match)
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            return StoredResponse(
+                202,
+                store.request_operation_cancellation(connection, operation_id, expected_version),
+                operation_id,
+            )
+
+        result, _ = store.execute_idempotently(key, "POST", target, fingerprint, mutation)
+        _set_etag(response, "operation", int(result.body["operation_version"]))
+        return JSONResponse(status_code=result.status_code, content=result.body, headers=response.headers)
 
     return app

@@ -25,6 +25,7 @@ def canonical_json(value: object) -> str:
 class StoredResponse:
     status_code: int
     body: dict[str, object]
+    operation_id: str | None = None
 
 
 class IdempotencyConflict(Exception):
@@ -39,12 +40,25 @@ class GenerationStateConflict(Exception):
     pass
 
 
+class OperationNotFound(Exception):
+    pass
+
+
+class OperationStateConflict(Exception):
+    pass
+
+
+class StaleOperation(Exception):
+    pass
+
+
 class SQLiteStore:
     def __init__(self, database_path: Path, idempotency_retention: timedelta = timedelta(days=30)) -> None:
         self.database_path = database_path
         self.idempotency_retention = idempotency_retention
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
+        self.recover_interrupted_operations()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -106,6 +120,7 @@ class SQLiteStore:
                     method TEXT NOT NULL,
                     target_path TEXT NOT NULL,
                     request_fingerprint TEXT NOT NULL,
+                    operation_id TEXT,
                     response_status INTEGER NOT NULL,
                     response_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -114,8 +129,255 @@ class SQLiteStore:
 
                 CREATE INDEX IF NOT EXISTS idempotency_expiry_idx
                     ON idempotency_records(expires_at);
+
+                CREATE TABLE IF NOT EXISTS operations (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    target_path TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL CHECK (
+                        state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'outcome_unknown')
+                    ),
+                    stage TEXT NOT NULL,
+                    provider_handoff_started INTEGER NOT NULL DEFAULT 0,
+                    cancellation_requested INTEGER NOT NULL DEFAULT 0,
+                    provider_request_id TEXT,
+                    result_resource_id TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    operation_version INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS operations_state_idx ON operations(state);
                 """
             )
+            idempotency_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(idempotency_records)")
+            }
+            if "operation_id" not in idempotency_columns:
+                connection.execute("ALTER TABLE idempotency_records ADD COLUMN operation_id TEXT")
+
+    def recover_interrupted_operations(self) -> None:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    """
+                    UPDATE operations
+                    SET state = 'cancelled',
+                        stage = 'cancelled_after_restart_before_handoff',
+                        error_code = 'service_restarted_before_handoff',
+                        error_message = 'The service restarted before provider handoff; the request was not retried.',
+                        operation_version = operation_version + 1,
+                        updated_at = ?
+                    WHERE state = 'queued' AND provider_handoff_started = 0
+                    """,
+                    (now,),
+                )
+                connection.execute(
+                    """
+                    UPDATE operations
+                    SET state = 'outcome_unknown',
+                        stage = 'outcome_unknown_after_restart',
+                        error_code = 'provider_outcome_unknown',
+                        error_message = 'The service restarted after possible provider handoff; the request was not retried.',
+                        operation_version = operation_version + 1,
+                        updated_at = ?
+                    WHERE state = 'running' AND provider_handoff_started = 1
+                    """,
+                    (now,),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def reserve_operation(
+        self,
+        key: str,
+        method: str,
+        target_path: str,
+        fingerprint: str,
+        operation_id: str,
+        kind: str = "provider_request",
+    ) -> tuple[StoredResponse, bool]:
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            now = _timestamp(_utc_now())
+            connection.execute(
+                """
+                INSERT INTO operations (
+                    id, kind, method, target_path, request_fingerprint, idempotency_key,
+                    state, stage, operation_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 'queued', 1, ?, ?)
+                """,
+                (operation_id, kind, method, target_path, fingerprint, key, now, now),
+            )
+            return StoredResponse(202, {
+                "operation_id": operation_id,
+                "state": "queued",
+                "operation_version": 1,
+            })
+
+        return self.execute_idempotently(key, method, target_path, fingerprint, mutation)
+
+    def begin_provider_handoff(self, operation_id: str) -> bool:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT state, cancellation_requested FROM operations WHERE id = ?",
+                    (operation_id,),
+                ).fetchone()
+                if row is None:
+                    raise OperationNotFound
+                if row["state"] != "queued":
+                    connection.commit()
+                    return False
+                if row["cancellation_requested"]:
+                    connection.execute(
+                        """
+                        UPDATE operations
+                        SET state = 'cancelled', stage = 'cancelled_before_handoff',
+                            provider_handoff_started = 0, operation_version = operation_version + 1,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, operation_id),
+                    )
+                    connection.commit()
+                    return False
+                connection.execute(
+                    """
+                    UPDATE operations
+                    SET state = 'running', stage = 'provider_handoff',
+                        provider_handoff_started = 1, operation_version = operation_version + 1,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, operation_id),
+                )
+                connection.commit()
+                return True
+            except Exception:
+                connection.rollback()
+                raise
+
+    def complete_operation(
+        self,
+        operation_id: str,
+        state: str,
+        *,
+        provider_request_id: str | None = None,
+        result_resource_id: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> dict[str, object]:
+        if state not in {"succeeded", "failed", "outcome_unknown"}:
+            raise ValueError("Operation completion state must be terminal.")
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT state FROM operations WHERE id = ?", (operation_id,),
+                ).fetchone()
+                if row is None:
+                    raise OperationNotFound
+                if row["state"] != "running":
+                    raise OperationStateConflict
+                connection.execute(
+                    """
+                    UPDATE operations
+                    SET state = ?, stage = ?, provider_request_id = ?,
+                        result_resource_id = ?, error_code = ?, error_message = ?,
+                        operation_version = operation_version + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        state,
+                        state,
+                        provider_request_id,
+                        result_resource_id,
+                        error_code,
+                        error_message,
+                        now,
+                        operation_id,
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        result = self.get_operation(operation_id)
+        if result is None:
+            raise OperationNotFound
+        return result
+
+    @staticmethod
+    def request_operation_cancellation(
+        connection: sqlite3.Connection,
+        operation_id: str,
+        expected_version: int,
+    ) -> dict[str, object]:
+        row = connection.execute(
+            "SELECT * FROM operations WHERE id = ?", (operation_id,),
+        ).fetchone()
+        if row is None:
+            raise OperationNotFound
+        if row["operation_version"] != expected_version:
+            raise StaleOperation
+        if row["state"] in {"succeeded", "failed", "cancelled"}:
+            raise OperationStateConflict
+
+        now = _timestamp(_utc_now())
+        state = row["state"]
+        stage = row["stage"]
+        if state == "queued":
+            state = "cancelled"
+            stage = "cancelled_before_handoff"
+        connection.execute(
+            """
+            UPDATE operations
+            SET state = ?, stage = ?, cancellation_requested = 1,
+                operation_version = operation_version + 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (state, stage, now, operation_id),
+        )
+        return SQLiteStore._operation_snapshot(
+            connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone(),
+        )
+
+    def get_operation(self, operation_id: str) -> dict[str, object] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM operations WHERE id = ?", (operation_id,),
+            ).fetchone()
+        return None if row is None else self._operation_snapshot(row)
+
+    @staticmethod
+    def _operation_snapshot(row: sqlite3.Row) -> dict[str, object]:
+        result: dict[str, object] = {
+            "id": row["id"],
+            "kind": row["kind"],
+            "state": row["state"],
+            "stage": row["stage"],
+            "cancellation_requested": bool(row["cancellation_requested"]),
+            "provider_handoff_started": bool(row["provider_handoff_started"]),
+            "operation_version": row["operation_version"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        for name in ("provider_request_id", "result_resource_id", "error_code", "error_message"):
+            if row[name] is not None:
+                result[name] = row[name]
+        return result
 
     @staticmethod
     def insert_generation_reference(
@@ -188,8 +450,8 @@ class SQLiteStore:
             try:
                 existing = connection.execute(
                     """
-                    SELECT method, target_path, request_fingerprint, response_status,
-                           response_json, expires_at
+                    SELECT method, target_path, request_fingerprint, operation_id,
+                           response_status, response_json, expires_at
                     FROM idempotency_records WHERE key = ?
                     """,
                     (key,),
@@ -215,15 +477,21 @@ class SQLiteStore:
                 connection.execute(
                     """
                     INSERT INTO idempotency_records (
-                        key, method, target_path, request_fingerprint,
+                        key, method, target_path, request_fingerprint, operation_id,
                         response_status, response_json, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         key,
                         method,
                         target_path,
                         fingerprint,
+                        response.operation_id
+                        or (
+                            response.body.get("operation_id")
+                            if isinstance(response.body.get("operation_id"), str)
+                            else None
+                        ),
                         response.status_code,
                         canonical_json(response.body),
                         _timestamp(now),
@@ -240,8 +508,8 @@ class SQLiteStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT method, target_path, request_fingerprint, response_status,
-                       response_json, expires_at
+                SELECT method, target_path, request_fingerprint, operation_id,
+                       response_status, response_json, expires_at
                 FROM idempotency_records WHERE key = ?
                 """,
                 (key,),
@@ -249,15 +517,25 @@ class SQLiteStore:
         if row is None:
             return {"status": "not_found", "uncertain": False}
         if row["expires_at"] <= _timestamp(_utc_now()):
-            return {"status": "unknown", "uncertain": True}
-        return {
-            "status": "found",
-            "method": row["method"],
-            "target_path": row["target_path"],
-            "request_fingerprint": row["request_fingerprint"],
-            "response_status": row["response_status"],
-            "response": json.loads(row["response_json"]),
-        }
+            result: dict[str, object] = {"status": "unknown", "uncertain": True}
+        else:
+            result = {
+                "status": "found",
+                "method": row["method"],
+                "target_path": row["target_path"],
+                "request_fingerprint": row["request_fingerprint"],
+                "response_status": row["response_status"],
+                "response": json.loads(row["response_json"]),
+            }
+        if row["operation_id"] is not None:
+            result["operation_id"] = row["operation_id"]
+            operation = self.get_operation(row["operation_id"])
+            if operation is None:
+                result["status"] = "unknown"
+                result["uncertain"] = True
+            else:
+                result["operation"] = operation
+        return result
 
     def get_session(self, session_id: str) -> dict[str, object] | None:
         with self._connect() as connection:
