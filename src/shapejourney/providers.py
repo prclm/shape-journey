@@ -11,6 +11,9 @@ from typing import Protocol
 
 from PIL import Image, ImageOps
 
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 50_000_000
+
 
 class ImageProvider(Protocol):
     def generate(self, prompt: str, count: int) -> list[Image.Image]: ...
@@ -57,16 +60,28 @@ class LiteLLMProvider:
             if not isinstance(item, dict):
                 raise ValueError("LiteLLM returned an invalid image candidate")
             if item.get("b64_json"):
+                encoded = item["b64_json"]
+                if not isinstance(encoded, str):
+                    raise ValueError("LiteLLM returned invalid base64 image data")
+                if len(encoded) > ((_MAX_IMAGE_BYTES + 2) // 3) * 4:
+                    raise ValueError("LiteLLM image exceeds the 20 MiB limit")
                 try:
-                    raw = base64.b64decode(item["b64_json"], validate=True)
+                    raw = base64.b64decode(encoded, validate=True)
                 except (ValueError, binascii.Error) as exc:
                     raise ValueError("LiteLLM returned invalid base64 image data") from exc
             elif item.get("url"):
-                with urllib.request.urlopen(item["url"], timeout=180) as response:
-                    raw = response.read()
+                url = item["url"]
+                if not isinstance(url, str):
+                    raise ValueError("LiteLLM returned an invalid image URL")
+                with urllib.request.urlopen(url, timeout=180) as response:
+                    raw = response.read(_MAX_IMAGE_BYTES + 1)
             else:
                 raise ValueError("LiteLLM candidate contains neither b64_json nor url")
+            if len(raw) > _MAX_IMAGE_BYTES:
+                raise ValueError("LiteLLM image exceeds the 20 MiB limit")
             with Image.open(io.BytesIO(raw)) as image:
+                if image.width * image.height > _MAX_IMAGE_PIXELS:
+                    raise ValueError("LiteLLM image exceeds the 50 megapixel limit")
                 images.append(_flatten(image))
         return images
 

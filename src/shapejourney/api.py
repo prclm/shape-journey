@@ -10,22 +10,31 @@ import re
 import sqlite3
 import uuid
 
-from fastapi import FastAPI, Header, Request, Response
+from fastapi import BackgroundTasks, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .api_store import (
+    CandidateNotReady,
+    GenerationStateConflict,
+    ImageProviderUnavailable,
     IdempotencyConflict,
     IdempotencyExpired,
     OperationNotFound,
     OperationStateConflict,
+    ProcessingRunActive,
     SQLiteStore,
+    SessionNotFound,
     StaleOperation,
+    StaleSession,
     StoredResponse,
     canonical_json,
 )
+from .artifact_storage import ArtifactStorage
 from .brief import Constraints, DesignBrief, validate_brief
+from .generation_service import GenerationService
+from .providers import ImageProvider, LiteLLMProvider
 
 
 class APIError(Exception):
@@ -248,13 +257,54 @@ def _set_etag(response: Response, prefix: str, version: int) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-def create_app(store: SQLiteStore | None = None) -> FastAPI:
+def _configured_image_provider() -> ImageProvider:
+    base_url = os.environ.get("LITELLM_BASE_URL", "").strip()
+    api_key = os.environ.get("LITELLM_API_KEY", "").strip()
+    model = os.environ.get("LITELLM_IMAGE_MODEL", "").strip()
+    if not base_url or not api_key or not model:
+        raise APIError(
+            503,
+            "image_provider_unavailable",
+            "Image generation is not configured for this service.",
+        )
+    try:
+        return LiteLLMProvider(base_url, api_key, model)
+    except ValueError as exc:
+        raise APIError(
+            503,
+            "image_provider_unavailable",
+            "The configured image provider is invalid.",
+        ) from exc
+
+
+def _positive_processing_setting(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise APIError(422, "invalid_processing_settings", f"{name} must be a finite positive number.")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise APIError(
+            422,
+            "invalid_processing_settings",
+            f"{name} must be a finite positive number.",
+        ) from exc
+    if not math.isfinite(number) or number <= 0 or number > 1000:
+        raise APIError(422, "invalid_processing_settings", f"{name} must be greater than 0 and at most 1000.")
+    return number
+
+
+def create_app(
+    store: SQLiteStore | None = None,
+    image_provider: ImageProvider | None = None,
+    artifact_storage: ArtifactStorage | None = None,
+) -> FastAPI:
     if store is None:
         data_dir = Path(os.environ.get(
             "SHAPEJOURNEY_DATA_DIR",
             str(Path.home() / ".local" / "share" / "shapejourney"),
         ))
         store = SQLiteStore(data_dir / "api.sqlite3")
+    artifact_storage = artifact_storage or ArtifactStorage(store.database_path.parent / "artifacts")
 
     app = FastAPI(
         title="Shape Journey API",
@@ -263,6 +313,8 @@ def create_app(store: SQLiteStore | None = None) -> FastAPI:
     )
     app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_048_576)
     app.state.store = store
+    app.state.artifact_storage = artifact_storage
+    app.state.image_provider = image_provider
 
     @app.exception_handler(APIError)
     async def handle_api_error(_: Request, exc: APIError) -> JSONResponse:
@@ -319,6 +371,74 @@ def create_app(store: SQLiteStore | None = None) -> FastAPI:
         return JSONResponse(
             status_code=412,
             content={"error": {"code": "precondition_failed", "message": "The operation snapshot is stale."}},
+        )
+
+    @app.exception_handler(SessionNotFound)
+    async def handle_session_not_found(_: Request, __: SessionNotFound) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "session_not_found", "message": "The session does not exist."}},
+        )
+
+    @app.exception_handler(StaleSession)
+    async def handle_stale_session(_: Request, __: StaleSession) -> JSONResponse:
+        return JSONResponse(
+            status_code=412,
+            content={"error": {"code": "precondition_failed", "message": "The session snapshot is stale."}},
+        )
+
+    @app.exception_handler(GenerationStateConflict)
+    async def handle_generation_state_conflict(
+        _: Request,
+        __: GenerationStateConflict,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "generation_state_conflict",
+                    "message": "The generation or processing state does not allow this request.",
+                }
+            },
+        )
+
+    @app.exception_handler(CandidateNotReady)
+    async def handle_candidate_not_ready(_: Request, __: CandidateNotReady) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "candidate_not_ready",
+                    "message": "The candidate has not arrived or has no saved image to process.",
+                }
+            },
+        )
+
+    @app.exception_handler(ProcessingRunActive)
+    async def handle_processing_run_active(_: Request, __: ProcessingRunActive) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "processing_run_active",
+                    "message": "A processing run for this candidate is already queued or running.",
+                }
+            },
+        )
+
+    @app.exception_handler(ImageProviderUnavailable)
+    async def handle_image_provider_unavailable(
+        _: Request,
+        __: ImageProviderUnavailable,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "code": "image_provider_unavailable",
+                    "message": "Image generation is not configured for this service.",
+                }
+            },
         )
 
     @app.exception_handler(RequestValidationError)
@@ -534,6 +654,178 @@ def create_app(store: SQLiteStore | None = None) -> FastAPI:
         result, _ = store.execute_idempotently(key, "POST", target, fingerprint, mutation)
         _set_etag(response, "session", int(result.body["session_version"]))
         return JSONResponse(status_code=result.status_code, content=result.body, headers=response.headers)
+
+    @app.post("/api/v1/sessions/{session_id}/generations")
+    def create_generation(
+        session_id: str,
+        body: dict[str, object],
+        background_tasks: BackgroundTasks,
+        response: Response,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "session")
+        allowed = {"candidate_count", "close_small_cutouts"}
+        unexpected = set(body) - allowed
+        if unexpected:
+            raise APIError(422, "invalid_request", f"Unexpected field: {sorted(unexpected)[0]}.")
+        candidate_count = body.get("candidate_count", 3)
+        if (
+            isinstance(candidate_count, bool)
+            or not isinstance(candidate_count, int)
+            or not 1 <= candidate_count <= 3
+        ):
+            raise APIError(422, "invalid_candidate_count", "candidate_count must be an integer from 1 to 3.")
+        close_small_cutouts = body.get("close_small_cutouts", False)
+        if not isinstance(close_small_cutouts, bool):
+            raise APIError(422, "invalid_processing_settings", "close_small_cutouts must be a boolean.")
+        provider = image_provider
+        if provider is None:
+            try:
+                provider = _configured_image_provider()
+            except APIError:
+                provider = None
+        settings: dict[str, object] = {
+            "threshold": 128,
+            "min_detail_mm": 1.0,
+            "min_cutout_mm": 1.0,
+            "close_small_cutouts": close_small_cutouts,
+        }
+        target = f"/api/v1/sessions/{session_id}/generations"
+        fingerprint = _fingerprint("POST", target, body, if_match)
+        result, replayed = store.reserve_generation(
+            key,
+            "POST",
+            target,
+            fingerprint,
+            session_id,
+            expected_version,
+            candidate_count,
+            settings,
+            provider_available=provider is not None,
+        )
+        generation_id = result.body.get("id")
+        if not isinstance(generation_id, str):
+            raise RuntimeError("The generation reservation omitted its ID.")
+        if not replayed:
+            if provider is None:
+                raise ImageProviderUnavailable
+            background_tasks.add_task(
+                GenerationService(store, artifact_storage, provider).run_generation,
+                generation_id,
+            )
+        _set_etag(response, "session", int(result.body["session_version"]))
+        response.headers["Location"] = f"/api/v1/generations/{generation_id}"
+        return JSONResponse(
+            status_code=result.status_code,
+            content=result.body,
+            headers=response.headers,
+        )
+
+    @app.get("/api/v1/generations/{generation_id}")
+    def get_generation(generation_id: str, response: Response) -> dict[str, object]:
+        generation = store.get_generation(generation_id)
+        if generation is None:
+            raise APIError(404, "generation_not_found", "The generation does not exist.")
+        _set_etag(response, "session", int(generation["session_version"]))
+        return generation
+
+    @app.post("/api/v1/candidates/{candidate_id}/processing-runs")
+    def create_processing_run(
+        candidate_id: str,
+        body: dict[str, object],
+        background_tasks: BackgroundTasks,
+        response: Response,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        expected_version = _required_match(if_match, "session")
+        allowed = {"close_small_cutouts", "threshold", "min_detail_mm", "min_cutout_mm"}
+        unexpected = set(body) - allowed
+        if unexpected:
+            raise APIError(422, "invalid_request", f"Unexpected field: {sorted(unexpected)[0]}.")
+        close_small_cutouts = body.get("close_small_cutouts", False)
+        if not isinstance(close_small_cutouts, bool):
+            raise APIError(422, "invalid_processing_settings", "close_small_cutouts must be a boolean.")
+        threshold = body.get("threshold", 128)
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or not 0 <= threshold <= 255:
+            raise APIError(422, "invalid_processing_settings", "threshold must be an integer from 0 to 255.")
+        settings: dict[str, object] = {
+            "threshold": threshold,
+            "min_detail_mm": _positive_processing_setting(body.get("min_detail_mm", 1.0), "min_detail_mm"),
+            "min_cutout_mm": _positive_processing_setting(body.get("min_cutout_mm", 1.0), "min_cutout_mm"),
+            "close_small_cutouts": close_small_cutouts,
+        }
+        target = f"/api/v1/candidates/{candidate_id}/processing-runs"
+        fingerprint = _fingerprint("POST", target, body, if_match)
+        result, replayed = store.reserve_processing_run(
+            key,
+            target,
+            fingerprint,
+            candidate_id,
+            expected_version,
+            settings,
+        )
+        run_id = result.body.get("id")
+        if not isinstance(run_id, str):
+            raise RuntimeError("The processing-run reservation omitted its ID.")
+        if not replayed:
+            background_tasks.add_task(
+                GenerationService(store, artifact_storage, image_provider).run_processing,
+                run_id,
+            )
+        _set_etag(response, "session", int(result.body["session_version"]))
+        response.headers["Location"] = f"/api/v1/processing-runs/{run_id}"
+        return JSONResponse(
+            status_code=result.status_code,
+            content=result.body,
+            headers=response.headers,
+        )
+
+    @app.get("/api/v1/processing-runs/{run_id}")
+    def get_processing_run(run_id: str, response: Response) -> dict[str, object]:
+        run = store.get_processing_run(run_id)
+        if run is None:
+            raise APIError(404, "processing_run_not_found", "The processing run does not exist.")
+        _set_etag(response, "session", int(run["session_version"]))
+        return run
+
+    @app.get("/api/v1/artifacts/{artifact_id}")
+    def get_artifact(artifact_id: str) -> Response:
+        artifact = store.get_artifact(artifact_id)
+        if artifact is None:
+            raise APIError(404, "artifact_not_found", "The artifact does not exist.")
+        try:
+            path = artifact_storage.path(artifact_id)
+        except ValueError as exc:
+            raise APIError(404, "artifact_not_found", "The artifact does not exist.") from exc
+        if not path.is_file():
+            raise APIError(410, "artifact_missing", "The artifact file is unavailable.")
+        content = path.read_bytes()
+        if (
+            len(content) != artifact["size_bytes"]
+            or hashlib.sha256(content).hexdigest() != artifact["sha256"]
+        ):
+            raise APIError(410, "artifact_corrupt", "The artifact failed its integrity check.")
+        extension = {
+            "raw_image": ".png",
+            "mask": ".png",
+            "svg": ".svg",
+            "preview": ".png",
+            "diagnostic": ".png",
+            "report": ".json",
+            "original_svg": ".svg",
+        }.get(str(artifact["kind"]), ".bin")
+        return Response(
+            content=content,
+            media_type=str(artifact["content_type"]),
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="{artifact_id}{extension}"',
+            },
+        )
 
     @app.post("/api/v1/requests/lookup")
     def lookup_request(body: dict[str, object]) -> dict[str, object]:

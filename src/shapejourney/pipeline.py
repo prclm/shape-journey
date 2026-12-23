@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cairosvg
+import numpy as np
 from PIL import Image
 
 from .brief import DesignBrief, validate_brief
@@ -13,6 +16,97 @@ from .prompt import NEGATIVE_PROMPT, build_prompt
 from .providers import ImageProvider
 from .report import validate_svg
 from .vectorize import vectorize
+
+
+@dataclass
+class ProcessedCandidate:
+    mask: np.ndarray
+    svg: str
+    report: dict[str, Any]
+    original_svg: str | None = None
+
+
+def process_candidate(
+    brief: DesignBrief,
+    image: Image.Image,
+    threshold: int = 128,
+    min_detail_mm: float = 1.0,
+    min_cutout_mm: float = 1.0,
+    close_undersized_cutouts: bool = False,
+) -> ProcessedCandidate:
+    validate_brief(brief, require_approval=False)
+    mask = extract_mask(image, threshold)
+    svg = vectorize(mask, brief.constraints.width_mm, brief.constraints.height_mm)
+    report = validate_svg(
+        svg,
+        mask,
+        brief.constraints.width_mm,
+        brief.constraints.height_mm,
+        min_detail_mm,
+        min_cutout_mm,
+        brief.constraints.internal_cutouts,
+    )
+    original_svg = None
+    if close_undersized_cutouts:
+        original_svg = svg
+        mask, closed_cutouts = close_small_cutouts(
+            mask, brief.constraints.width_mm, brief.constraints.height_mm, min_cutout_mm,
+        )
+        if closed_cutouts:
+            svg = vectorize(mask, brief.constraints.width_mm, brief.constraints.height_mm)
+        report = validate_svg(
+            svg,
+            mask,
+            brief.constraints.width_mm,
+            brief.constraints.height_mm,
+            min_detail_mm,
+            min_cutout_mm,
+            brief.constraints.internal_cutouts,
+        )
+        report["post_generation_repairs"] = [{
+            "action": "close_undersized_cutouts",
+            "count": len(closed_cutouts),
+            "closed_sizes_mm": closed_cutouts,
+        }] if closed_cutouts else []
+    return ProcessedCandidate(mask, svg, report, original_svg)
+
+
+def write_processing_artifacts(
+    processed: ProcessedCandidate,
+    output: Path,
+    settings: dict[str, Any],
+) -> dict[str, Path]:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    mask_path = output.with_suffix(".mask.png")
+    output.write_text(processed.svg, encoding="utf-8")
+    Image.fromarray(255 - processed.mask).save(mask_path)
+
+    preview_path = output.with_suffix(".preview.png")
+    cairosvg.svg2png(
+        bytestring=processed.svg.encode("utf-8"),
+        write_to=str(preview_path),
+        output_width=800,
+        background_color="white",
+    )
+    diagnostic_path = output.with_suffix(".diagnostic.png")
+    create_diagnostic_preview(preview_path, diagnostic_path, processed.mask, processed.report)
+
+    paths = {
+        "mask": mask_path,
+        "svg": output,
+        "preview": preview_path,
+        "diagnostic": diagnostic_path,
+        "report": output.with_suffix(".report.json"),
+        "settings": output.with_suffix(".settings.json"),
+    }
+    if processed.original_svg is not None:
+        original_path = output.with_suffix(".orig.svg")
+        original_path.write_text(processed.original_svg, encoding="utf-8")
+        processed.report["original_svg"] = original_path.name
+        paths["original_svg"] = original_path
+    paths["report"].write_text(json.dumps(processed.report, indent=2) + "\n", encoding="utf-8")
+    paths["settings"].write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    return paths
 
 
 def generate(
@@ -28,34 +122,41 @@ def generate(
         raise ValueError("Image provider returned an unexpected number of candidates")
     output.parent.mkdir(parents=True, exist_ok=True)
     prefix = output.with_suffix("")
-    evaluated = []
+    evaluated: list[tuple[int, ProcessedCandidate]] = []
     for index, image in enumerate(candidates, 1):
         image.save(f"{prefix}.candidate-{index}.png")
-        mask = extract_mask(image, threshold)
-        svg = vectorize(mask, brief.constraints.width_mm, brief.constraints.height_mm)
-        report = validate_svg(svg, mask, brief.constraints.width_mm, brief.constraints.height_mm,
-                              min_detail_mm, min_cutout_mm, brief.constraints.internal_cutouts)
-        evaluated.append((index, mask, svg, report))
+        evaluated.append((
+            index,
+            process_candidate(
+                brief,
+                image,
+                threshold,
+                min_detail_mm,
+                min_cutout_mm,
+            ),
+        ))
 
-    index, mask, svg, report = min(
-        evaluated, key=lambda item: (len(item[3]["issues"]), len(item[3]["warnings"]), item[0])
+    index, selected = min(
+        evaluated,
+        key=lambda item: (
+            len(item[1].report["issues"]),
+            len(item[1].report["warnings"]),
+            item[0],
+        ),
     )
     if close_undersized_cutouts:
-        original_path = Path(f"{prefix}.orig.svg")
-        original_path.write_text(svg, encoding="utf-8")
-        mask, closed_cutouts = close_small_cutouts(
-            mask, brief.constraints.width_mm, brief.constraints.height_mm, min_cutout_mm,
+        selected = process_candidate(
+            brief,
+            candidates[index - 1],
+            threshold,
+            min_detail_mm,
+            min_cutout_mm,
+            close_undersized_cutouts=True,
         )
-        if closed_cutouts:
-            svg = vectorize(mask, brief.constraints.width_mm, brief.constraints.height_mm)
-        report = validate_svg(svg, mask, brief.constraints.width_mm, brief.constraints.height_mm,
-                              min_detail_mm, min_cutout_mm, brief.constraints.internal_cutouts)
-        report["original_svg"] = original_path.name
-        report["post_generation_repairs"] = [{
-            "action": "close_undersized_cutouts",
-            "count": len(closed_cutouts),
-            "closed_sizes_mm": closed_cutouts,
-        }] if closed_cutouts else []
+        original_path = Path(f"{prefix}.orig.svg")
+        original_path.write_text(selected.original_svg or "", encoding="utf-8")
+        selected.report["original_svg"] = original_path.name
+    mask, svg, report = selected.mask, selected.svg, selected.report
     Image.fromarray(255 - mask).save(f"{prefix}.mask.png")
     output.write_text(svg, encoding="utf-8")
     preview_path = Path(f"{prefix}.preview.png")
@@ -80,11 +181,11 @@ def generate(
     report["candidates"] = [
         {
             "index": number,
-            "status": report["status"] if number == index else result["status"],
-            "issues": report["issues"] if number == index else result["issues"],
-            "warnings": report["warnings"] if number == index else result["warnings"],
+            "status": report["status"] if number == index else result.report["status"],
+            "issues": report["issues"] if number == index else result.report["issues"],
+            "warnings": report["warnings"] if number == index else result.report["warnings"],
         }
-        for number, _, _, result in evaluated
+        for number, result in evaluated
     ]
     Path(f"{prefix}.report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
