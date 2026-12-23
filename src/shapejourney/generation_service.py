@@ -15,7 +15,8 @@ from .deletion_service import DeletionService
 from .operations import OperationService, ProviderOutcomeUnknown, ProviderRejected, ProviderResult
 from .pipeline import process_candidate, write_processing_artifacts
 from .prompt import NEGATIVE_PROMPT, build_prompt
-from .providers import ImageProvider
+from .providers import ImageProvider, ProviderRequestRejected, ReferenceImageProvider
+from .reference_images import ReferenceError, ReferenceLimits, prepare_reference_request
 
 
 _ARTIFACT_FORMATS = {
@@ -37,20 +38,69 @@ class GenerationService:
         artifacts: ArtifactStorage,
         provider: ImageProvider | None,
         deletion_service: DeletionService | None = None,
+        reference_limits: ReferenceLimits | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
         self.provider = provider
         self.deletion_service = deletion_service
+        self.reference_limits = reference_limits or ReferenceLimits.from_environment()
         self.operations = OperationService(store)
 
     def run_generation(self, generation_id: str) -> None:
-        generation = self.store.get_generation(generation_id)
+        try:
+            generation = self.store.get_generation(generation_id)
+        except ReferenceError as exc:
+            self.store.fail_generation_before_handoff(generation_id, exc.code, exc.message)
+            reference = self.store.get_generation_reference(generation_id)
+            if reference is not None:
+                self._process_deletions(reference["session_id"])
+            return
         if generation is None:
             raise CandidateNotReady
         operation_id = generation.get("operation_id")
         if not isinstance(operation_id, str):
             raise CandidateNotReady
+
+        prepared_reference_request = None
+        if generation["references"]:
+            revision = self.store.get_brief_revision(generation["session_id"], generation["brief_revision"])
+            if revision is None:
+                raise CandidateNotReady
+            brief = self._brief(revision["brief"])
+            prompt = build_prompt(brief) + "\n\nAvoid: " + NEGATIVE_PROMPT
+            with self.store._connect() as connection:
+                row = connection.execute(
+                    "SELECT reference_route_id FROM generations WHERE id = ?", (generation_id,),
+                ).fetchone()
+                images = connection.execute(
+                    """
+                    SELECT i.* FROM generation_references gr
+                    JOIN reference_images i ON i.sha256 = gr.image_sha256
+                    WHERE gr.generation_id = ? ORDER BY gr.ordinal
+                    """,
+                    (generation_id,),
+                ).fetchall()
+            try:
+                if row is None or not row["reference_route_id"]:
+                    raise ReferenceError(409, "reference_route_changed", "The pinned provider route is unavailable.")
+                if len(images) != len(generation["references"]):
+                    raise ReferenceError(410, "reference_image_corrupt", "A generation reference image is missing.")
+                prepared_reference_request, _ = prepare_reference_request(
+                    self.provider, self.reference_limits, prompt, generation["candidate_count"], images,
+                    generation["reference_instruction"], row["reference_route_id"],
+                )
+            except ReferenceError as exc:
+                self.store.fail_generation_before_handoff(generation_id, exc.code, exc.message)
+                self._process_deletions(generation["session_id"])
+                return
+            except (TypeError, ValueError):
+                self.store.fail_generation_before_handoff(
+                    generation_id, "reference_preflight_failed",
+                    "The provider request could not be prepared safely.",
+                )
+                self._process_deletions(generation["session_id"])
+                return
 
         def provider_call() -> ProviderResult:
             if self.provider is None:
@@ -65,7 +115,17 @@ class GenerationService:
             settings = generation["settings"]
             prompt = build_prompt(brief) + "\n\nAvoid: " + NEGATIVE_PROMPT
             try:
-                images = self.provider.generate(prompt, generation["candidate_count"])
+                if prepared_reference_request is not None:
+                    if not isinstance(self.provider, ReferenceImageProvider):
+                        raise RuntimeError("The reference provider is unavailable.")
+                    images = self.provider.generate_prepared_reference_request(prepared_reference_request)
+                else:
+                    images = self.provider.generate(prompt, generation["candidate_count"])
+            except ProviderRequestRejected as exc:
+                self.store.set_generation_state(
+                    generation_id, "failed", "provider_rejected", str(exc),
+                )
+                raise ProviderRejected("provider_rejected", str(exc)) from exc
             except Exception as exc:
                 self.store.set_generation_state(
                     generation_id,

@@ -9,6 +9,8 @@ import sqlite3
 from typing import Callable, Iterator
 import uuid
 
+from .reference_images import ReferenceError
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -296,6 +298,29 @@ class SQLiteStore:
                     deleted_at TEXT NOT NULL,
                     PRIMARY KEY (kind, resource_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS reference_images (
+                    sha256 TEXT PRIMARY KEY,
+                    content BLOB NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS session_references (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(id),
+                    image_sha256 TEXT NOT NULL REFERENCES reference_images(sha256),
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS session_references_session_idx
+                    ON session_references(session_id, created_at, id);
+                CREATE TABLE IF NOT EXISTS generation_references (
+                    generation_id TEXT NOT NULL REFERENCES generations(id),
+                    ordinal INTEGER NOT NULL,
+                    reference_id TEXT NOT NULL,
+                    image_sha256 TEXT NOT NULL REFERENCES reference_images(sha256),
+                    PRIMARY KEY (generation_id, ordinal)
+                );
                 """
             )
             idempotency_columns = {
@@ -314,6 +339,8 @@ class SQLiteStore:
                 "settings_json": "TEXT NOT NULL DEFAULT '{}'",
                 "error_code": "TEXT",
                 "error_message": "TEXT",
+                "reference_instruction": "TEXT",
+                "reference_route_id": "TEXT",
             }
             for name, definition in generation_migrations.items():
                 if name not in generation_columns:
@@ -944,6 +971,10 @@ class SQLiteStore:
         candidate_count: int,
         settings: dict[str, object],
         provider_available: bool = True,
+        reference_ids: list[str] | None = None,
+        reference_instruction: str | None = None,
+        reference_preflight: Callable[[sqlite3.Connection, list[sqlite3.Row], str], str] | None = None,
+        max_reference_count: int = 0,
     ) -> tuple[StoredResponse, bool]:
         operation_id = f"op_{uuid.uuid4().hex}"
         generation_id = f"gen_{uuid.uuid4().hex}"
@@ -971,6 +1002,34 @@ class SQLiteStore:
             if not provider_available:
                 raise ImageProviderUnavailable
 
+            images = []
+            if reference_ids:
+                if len(reference_ids) > max_reference_count:
+                    raise ReferenceError(422, "provider_reference_limit_exceeded", "The configured reference count limit was exceeded.")
+                for reference_id in reference_ids:
+                    image = connection.execute(
+                        """
+                        SELECT i.* FROM session_references r
+                        LEFT JOIN reference_images i ON i.sha256 = r.image_sha256
+                        WHERE r.id = ? AND r.session_id = ?
+                        """,
+                        (reference_id, session_id),
+                    ).fetchone()
+                    if image is None:
+                        raise ReferenceError(422, "invalid_reference_selection", "A reference is not available in this session.")
+                    if image["sha256"] is None:
+                        raise ReferenceError(410, "reference_image_corrupt", "A selected reference image is missing.")
+                    images.append(image)
+                brief = connection.execute(
+                    "SELECT brief_json FROM brief_revisions WHERE session_id = ? AND revision = ?",
+                    (session_id, session["current_revision"]),
+                ).fetchone()
+                if brief is None or reference_preflight is None:
+                    raise RuntimeError("Reference generation preflight is unavailable.")
+                route_id = reference_preflight(connection, images, brief["brief_json"])
+            else:
+                route_id = None
+
             now = _timestamp(_utc_now())
             connection.execute(
                 """
@@ -994,8 +1053,9 @@ class SQLiteStore:
                 """
                 INSERT INTO generations (
                     id, session_id, brief_revision, created_at, updated_at,
-                    operation_id, state, candidate_count, settings_json
-                ) VALUES (?, ?, ?, ?, ?, ?, 'generating', ?, ?)
+                    operation_id, state, candidate_count, settings_json,
+                    reference_instruction, reference_route_id
+                ) VALUES (?, ?, ?, ?, ?, ?, 'generating', ?, ?, ?, ?)
                 """,
                 (
                     generation_id,
@@ -1006,8 +1066,21 @@ class SQLiteStore:
                     operation_id,
                     candidate_count,
                     canonical_json(settings),
+                    reference_instruction,
+                    route_id,
                 ),
             )
+            if reference_ids:
+                connection.executemany(
+                    """
+                    INSERT INTO generation_references (generation_id, ordinal, reference_id, image_sha256)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [
+                        (generation_id, ordinal, reference_id, image["sha256"])
+                        for ordinal, (reference_id, image) in enumerate(zip(reference_ids, images, strict=True))
+                    ],
+                )
             connection.executemany(
                 """
                 INSERT INTO candidates (
@@ -1176,6 +1249,17 @@ class SQLiteStore:
             """,
             (generation_id,),
         ).fetchall()
+        references = connection.execute(
+            """
+            SELECT gr.ordinal, gr.reference_id, gr.image_sha256,
+                   i.sha256, i.width, i.height, i.size_bytes
+            FROM generation_references gr LEFT JOIN reference_images i ON i.sha256 = gr.image_sha256
+            WHERE gr.generation_id = ? ORDER BY gr.ordinal
+            """,
+            (generation_id,),
+        ).fetchall()
+        if any(item["sha256"] is None for item in references):
+            raise ReferenceError(410, "reference_image_corrupt", "A generation reference image is missing.")
         candidate_snapshots = []
         for candidate in candidates:
             raw_image = None
@@ -1222,6 +1306,19 @@ class SQLiteStore:
             "session_version": session["session_version"],
             "created_at": generation["created_at"],
             "updated_at": generation["updated_at"],
+            "reference_instruction": generation["reference_instruction"],
+            "references": [
+                {
+                    "reference_id": item["reference_id"],
+                    "media_type": "image/png",
+                    "width": item["width"],
+                    "height": item["height"],
+                    "size_bytes": item["size_bytes"],
+                    "sha256": f'sha256:{item["sha256"]}',
+                    "image_url": f'/api/v1/generations/{generation_id}/references/{item["ordinal"]}/image',
+                }
+                for item in references
+            ],
         }
         if generation["operation_id"] is not None:
             snapshot["operation_id"] = generation["operation_id"]
@@ -1904,6 +2001,70 @@ class SQLiteStore:
                     )
                 self._bump_session_version(connection, generation["session_id"], now)
                 connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def fail_generation_before_handoff(self, generation_id: str, code: str, message: str) -> bool:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    """
+                    SELECT g.session_id, g.operation_id, o.state FROM generations g
+                    JOIN operations o ON o.id = g.operation_id WHERE g.id = ?
+                    """,
+                    (generation_id,),
+                ).fetchone()
+                if row is None:
+                    connection.commit()
+                    return False
+                if row["state"] == "cancelled":
+                    connection.execute(
+                        """
+                        UPDATE generations SET state = 'cancelled', error_code = 'cancelled_before_handoff',
+                            error_message = 'The generation was cancelled before provider handoff.', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, generation_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE candidates SET state = 'cancelled', error_code = 'cancelled_before_handoff',
+                            error_message = 'The generation was cancelled before provider handoff.', updated_at = ?
+                        WHERE generation_id = ? AND state = 'pending'
+                        """,
+                        (now, generation_id),
+                    )
+                    self._bump_session_version(connection, row["session_id"], now)
+                    connection.commit()
+                    return True
+                if row["state"] != "queued":
+                    connection.commit()
+                    return False
+                connection.execute(
+                    """
+                    UPDATE operations SET state = 'failed', stage = 'failed_before_handoff',
+                        error_code = ?, error_message = ?, operation_version = operation_version + 1,
+                        updated_at = ? WHERE id = ?
+                    """,
+                    (code, message, now, row["operation_id"]),
+                )
+                connection.execute(
+                    "UPDATE generations SET state = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?",
+                    (code, message, now, generation_id),
+                )
+                connection.execute(
+                    """
+                    UPDATE candidates SET state = 'failed', error_code = ?, error_message = ?, updated_at = ?
+                    WHERE generation_id = ? AND state = 'pending'
+                    """,
+                    (code, message, now, generation_id),
+                )
+                self._bump_session_version(connection, row["session_id"], now)
+                connection.commit()
+                return True
             except Exception:
                 connection.rollback()
                 raise
@@ -2751,7 +2912,13 @@ class SQLiteStore:
                     "generation": [],
                     "candidate": [],
                     "processing_run": [],
+                    "reference": [],
                 }
+                children["reference"] = [
+                    row["id"] for row in connection.execute(
+                        "SELECT id FROM session_references WHERE session_id = ?", (session_id,),
+                    )
+                ]
                 generations = connection.execute(
                     "SELECT id FROM generations WHERE session_id = ?", (session_id,),
                 ).fetchall()
@@ -2826,6 +2993,27 @@ class SQLiteStore:
                     )
                     """,
                     (session_id,),
+                )
+                connection.execute(
+                    """
+                    DELETE FROM generation_references WHERE generation_id IN (
+                        SELECT id FROM generations WHERE session_id = ?
+                    )
+                    """,
+                    (session_id,),
+                )
+                connection.execute("DELETE FROM session_references WHERE session_id = ?", (session_id,))
+                connection.execute(
+                    """
+                    DELETE FROM reference_images
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM session_references r
+                        WHERE r.image_sha256 = reference_images.sha256
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM generation_references g
+                        WHERE g.image_sha256 = reference_images.sha256
+                    )
+                    """
                 )
                 connection.execute("DELETE FROM generations WHERE session_id = ?", (session_id,))
                 connection.execute("DELETE FROM brief_revisions WHERE session_id = ?", (session_id,))
