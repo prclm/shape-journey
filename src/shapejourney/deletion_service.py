@@ -25,14 +25,11 @@ class DeletionService:
             [str(artifact_id) for artifact_id in artifact_ids],
         )
         try:
-            for artifact_id, relative_path in zip(artifact_ids, relative_paths, strict=True):
-                artifact_id = str(artifact_id)
+            for _, relative_path in zip(artifact_ids, relative_paths, strict=True):
                 relative_path = str(relative_path)
                 if relative_path in retained_paths:
                     continue
-                if relative_path != f"{artifact_id}.bin":
-                    raise ValueError("The artifact path does not match its stored identifier.")
-                self.artifacts.path(artifact_id).unlink(missing_ok=True)
+                self.artifacts.path_for_relative(relative_path).unlink(missing_ok=True)
         except (OSError, ValueError) as exc:
             self.store.fail_deletion(
                 deletion_id,

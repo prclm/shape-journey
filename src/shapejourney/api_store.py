@@ -260,7 +260,7 @@ class SQLiteStore:
                     content_type TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL,
                     sha256 TEXT NOT NULL,
-                    relative_path TEXT NOT NULL UNIQUE,
+                    relative_path TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
 
@@ -328,6 +328,7 @@ class SQLiteStore:
             for name, definition in artifact_migrations.items():
                 if name not in artifact_columns:
                     connection.execute(f"ALTER TABLE artifacts ADD COLUMN {name} {definition}")
+            self._migrate_shared_artifact_paths(connection)
             session_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(sessions)")
             }
@@ -369,6 +370,75 @@ class SQLiteStore:
                 connection.execute(
                     "ALTER TABLE processing_runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0"
                 )
+
+    @staticmethod
+    def _migrate_shared_artifact_paths(connection: sqlite3.Connection) -> None:
+        for index in connection.execute("PRAGMA index_list(artifacts)").fetchall():
+            if not index["unique"]:
+                continue
+            index_name = str(index["name"]).replace('"', '""')
+            columns = [
+                row["name"]
+                for row in connection.execute(f'PRAGMA index_info("{index_name}")')
+            ]
+            if columns == ["relative_path"]:
+                break
+        else:
+            return
+
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                """
+                CREATE TABLE artifacts_without_unique_path (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(id),
+                    generation_id TEXT NOT NULL REFERENCES generations(id),
+                    candidate_id TEXT NOT NULL REFERENCES candidates(id),
+                    run_id TEXT REFERENCES processing_runs(id),
+                    brief_revision INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    availability_state TEXT NOT NULL DEFAULT 'available',
+                    integrity_json TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO artifacts_without_unique_path (
+                    id, session_id, generation_id, candidate_id, run_id, brief_revision,
+                    kind, content_type, size_bytes, sha256, relative_path, created_at,
+                    availability_state, integrity_json
+                )
+                SELECT
+                    id, session_id, generation_id, candidate_id, run_id, brief_revision,
+                    kind, content_type, size_bytes, sha256, relative_path, created_at,
+                    availability_state, integrity_json
+                FROM artifacts
+                """
+            )
+            connection.execute("DROP TABLE artifacts")
+            connection.execute(
+                "ALTER TABLE artifacts_without_unique_path RENAME TO artifacts"
+            )
+            connection.execute(
+                "CREATE INDEX artifacts_candidate_idx ON artifacts(candidate_id, created_at)"
+            )
+            connection.execute(
+                "CREATE INDEX artifacts_run_idx ON artifacts(run_id, created_at)"
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
 
     def recover_interrupted_operations(self) -> None:
         now = _timestamp(_utc_now())
@@ -1823,6 +1893,15 @@ class SQLiteStore:
                     """,
                     (state, error_code, error_message, now, generation_id),
                 )
+                if state == "failed":
+                    connection.execute(
+                        """
+                        UPDATE candidates
+                        SET state = 'failed', error_code = ?, error_message = ?, updated_at = ?
+                        WHERE generation_id = ? AND state = 'pending'
+                        """,
+                        (error_code, error_message, now, generation_id),
+                    )
                 self._bump_session_version(connection, generation["session_id"], now)
                 connection.commit()
             except Exception:

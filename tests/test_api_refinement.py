@@ -176,9 +176,14 @@ def test_uncertain_refinement_is_not_retried_on_idempotent_replay(tmp_path):
     first = start_refinement(client, session["id"], 1, "refine-uncertain", {})
     operation = client.get(first.headers["location"]).json()
     replay = start_refinement(client, session["id"], 1, "refine-uncertain", {})
+    lookup = client.post(
+        "/api/v1/requests/lookup",
+        json={"idempotency_key": "refine-uncertain"},
+    )
 
     assert operation["state"] == "outcome_unknown"
     assert replay.json() == first.json()
+    assert lookup.json()["operation"]["state"] == "outcome_unknown"
     assert len(chat.calls) == 1
 
 

@@ -171,7 +171,7 @@ class GenerationService:
             if revision is None:
                 raise CandidateNotReady
             brief = self._brief(revision["brief"])
-            with Image.open(self.artifacts.path(artifact["id"])) as source:
+            with Image.open(self.artifacts.path_for_relative(artifact["relative_path"])) as source:
                 image = source.copy()
             settings = run["settings"]
             processed = process_candidate(
