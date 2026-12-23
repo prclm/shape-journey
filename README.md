@@ -113,11 +113,15 @@ docker compose up --build shapejourney-api
 The service is reachable as `http://shapejourney-api:8000` by containers
 attached to the same Compose network. No host port is published. Sessions,
 brief revisions and idempotency records are stored in the persistent
-`shapejourney-data` volume. The API currently covers session creation and
-reading, immutable brief revisions, explicit approvals, conditional updates
-and idempotency lookup. Refinement, image generation, candidate processing,
-artifact retrieval and deletion are not implemented over HTTP yet; continue
-using the CLI for the existing workflow.
+`shapejourney-data` volume. The API covers session creation and reading,
+immutable brief revisions, explicit approvals, conditional updates,
+idempotency lookup, asynchronous image generation, automatic per-candidate
+processing, candidate reprocessing and artifact retrieval. Refinement and
+deletion are not implemented over HTTP; the existing CLI remains available.
+The API service needs `LITELLM_BASE_URL`, `LITELLM_API_KEY`, and
+`LITELLM_IMAGE_MODEL` from the Compose environment to generate image batches.
+Generation prompts and model requests are sent to that configured LiteLLM
+service; candidate images returned by it are persisted in the volume.
 
 The service has no API token or per-user authorization. It must remain on a
 trusted private Docker network. See the [HTTP API contract](docs/api.md) for

@@ -6,12 +6,11 @@ The API is an early, versioned foundation for the Open Plotter integration.
 The current implementation provides persistent sessions, immutable brief
 revisions, approvals, optimistic concurrency, idempotent request replay, and
 persistent provider-operation state with lookup and cancellation-request
-endpoints.
-The persistent data model can pin a generation to the exact approved brief
-revision; the generation HTTP endpoint is not implemented yet.
-Refinement, image generation, candidate processing, artifact delivery, and
-deletion are not exposed over HTTP yet. The provider-operation runner is an
-internal foundation and is not connected to a public generation endpoint.
+endpoints. It also provides asynchronous image-batch generation, independent
+local processing runs for received candidates, candidate reprocessing, and
+downloadable run artifacts.
+Refinement and explicit session or artifact deletion are not exposed over HTTP
+yet.
 
 The existing CLI remains available and is not replaced by this API.
 
@@ -34,14 +33,17 @@ assumes a trusted Docker host and trusted network participants. Any process
 that can reach the service can create and modify sessions. Do not publish the
 API port to an untrusted network. Open Plotter currently has no individual
 user accounts; this API does not claim per-user ownership or authorization.
-The current API container does not receive LiteLLM credentials because it does
-not yet make provider requests.
+The API container receives the LiteLLM URL, key, and image-model alias from
+the Compose environment. Image prompts and candidate-generation requests are
+sent to that configured LiteLLM service; generated candidate images are stored
+in the persistent data volume.
 
 The named `shapejourney-data` volume contains the SQLite database at
 `/var/lib/shapejourney/api.sqlite3`. SQLite uses write-ahead logging and full
 synchronous commits. The volume must be backed up and retained to preserve
 sessions and idempotency records across container recreation. The current
-implementation does not yet define artifact storage or deletion.
+implementation stores artifacts in the same volume but does not yet define
+artifact deletion or retention.
 
 For local development, set `SHAPEJOURNEY_DATA_DIR` to a writable directory.
 Without it, the API stores its database under
@@ -63,12 +65,16 @@ Without it, the API stores its database under
 - Mutations require `If-Match`. A stale session or brief version returns
   `412 precondition_failed`.
 - `session_version` increases atomically with each visible session change.
-- No paid provider endpoint is available in this API foundation. Future
-  provider endpoints must reserve a durable operation and idempotency record in
-  one transaction before provider handoff and must not automatically retry an
-  uncertain request.
+- Generation requests reserve a durable operation and idempotency record in
+  one transaction before provider handoff. An uncertain provider request is
+  never automatically retried.
 - Operation snapshots use ETags formatted as `"operation-N"`. Cancellation
   requests require the current operation ETag and their own idempotency key.
+- Generation, candidate, and processing-run snapshots include the current
+  monotonic `session_version`; responses use `ETag: "session-N"`.
+- Candidate count is limited to three per generation. Processing defaults are
+  threshold 128, minimum detail 1 mm, minimum cutout 1 mm, and
+  `close_small_cutouts: false`.
 
 ## Endpoints
 
@@ -237,6 +243,95 @@ automatically. Expired idempotency records remain stored and lookup returns
 `unknown`; the current implementation has no record-purge or operation-delete
 path.
 
+### Start a generation
+
+```http
+POST /api/v1/sessions/{session_id}/generations
+If-Match: "session-2"
+Idempotency-Key: batch-...
+Content-Type: application/json
+```
+
+```json
+{
+  "candidate_count": 3,
+  "close_small_cutouts": false
+}
+```
+
+Only the current approved brief revision can be generated. The candidate count
+defaults to three and must be from one to three. Repair is disabled by default.
+The `202 Accepted` response includes the immutable brief revision, operation
+ID, generation ID, and candidate slots in `pending` state. It does not include
+image data until the provider actually returns it. The current LiteLLM provider
+returns a complete batch rather than streaming individual images, so no
+intermediate candidate is published. Once the batch arrives, all raw images
+are persisted and made available before local processing starts.
+
+Shape Journey automatically creates and processes one independent run for
+each arrived candidate. A local processing failure is recorded on that
+candidate and does not stop processing the others. Generation state becomes
+`completed` when the provider batch and all candidate runs finish; inspect each
+candidate and run for its independent state and technical report. A
+provider-side uncertainty remains `outcome_unknown` and is not retried.
+
+### Read a generation
+
+```http
+GET /api/v1/generations/{generation_id}
+```
+
+Returns the generation, its pinned brief revision, and candidate snapshots.
+Candidates expose a `raw_image` artifact reference only after the image has
+arrived and been persisted. Each candidate includes its processing-run
+snapshots and the current `session_version`.
+
+### Reprocess a candidate
+
+```http
+POST /api/v1/candidates/{candidate_id}/processing-runs
+If-Match: "session-8"
+Idempotency-Key: reprocess-...
+Content-Type: application/json
+```
+
+```json
+{"close_small_cutouts": false}
+```
+
+This creates a new run from the candidate's saved raw image and the exact brief
+revision pinned to its generation. It never calls the image provider. The new
+run and its artifacts are retained alongside earlier runs. The request may
+also specify `threshold` (0-255), `min_detail_mm` and `min_cutout_mm` (finite,
+positive values up to 1000 mm). Small-cutout repair remains disabled unless
+`close_small_cutouts` is explicitly true; when enabled, the report records the
+repair and the original SVG is retained.
+
+### Read a processing run
+
+```http
+GET /api/v1/processing-runs/{run_id}
+```
+
+Returns the run state, settings, textual `issues` and `warnings` in the report,
+and artifact references. A report with technical issues is still a completed
+processing run; it is not a guarantee of visual quality or cuttability.
+
+### Download an artifact
+
+```http
+GET /api/v1/artifacts/{artifact_id}
+```
+
+Artifacts are written to a temporary file and atomically renamed before their
+database reference is committed and announced. Responses are downloads with
+their recorded media type. Each artifact reference contains its session,
+generation, candidate and brief-revision IDs, optional processing-run ID, size,
+and SHA-256 digest. The download endpoint checks size and digest before
+returning the bytes. Candidate raw images have no processing-run association;
+masks, SVGs, previews, diagnostics, and reports are associated with the exact
+candidate and run that created them. Artifact files are limited to 20 MiB.
+
 ## Snapshot example
 
 ```json
@@ -283,13 +378,14 @@ path.
 | HTTP | Example codes |
 | --- | --- |
 | `400` | `idempotency_key_required`, `invalid_precondition` |
-| `404` | `session_not_found`, `brief_revision_not_found`, `operation_not_found` |
-| `409` | `approval_already_decided`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `stale_brief_revision` |
+| `404` | `session_not_found`, `brief_revision_not_found`, `operation_not_found`, `generation_not_found`, `processing_run_not_found`, `artifact_not_found` |
+| `409` | `approval_already_decided`, `candidate_not_ready`, `generation_state_conflict`, `idempotency_conflict`, `idempotency_expired`, `operation_not_cancellable`, `processing_run_active`, `stale_brief_revision` |
+| `410` | `artifact_missing`, `artifact_corrupt` |
 | `412` | `precondition_failed` |
 | `413` | `request_too_large` |
-| `422` | `invalid_request`, `invalid_brief`, `invalid_dimensions` |
+| `422` | `invalid_request`, `invalid_brief`, `invalid_candidate_count`, `invalid_dimensions`, `invalid_processing_settings` |
+| `503` | `image_provider_unavailable` |
 | `428` | `precondition_required` |
 
-This API foundation does not yet expose provider, generation, candidate,
-processing-run, or artifact operations. Do not use it as a substitute for the
-manual SVG workflow until those lifecycle endpoints are implemented.
+This API still does not expose refinement or deletion. Keep the manual SVG
+workflow available when the optional service is disabled or unavailable.

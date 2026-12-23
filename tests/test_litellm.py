@@ -10,6 +10,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from shapejourney.cli import main
+from shapejourney.providers import LiteLLMProvider
 
 
 @pytest.fixture
@@ -109,6 +110,18 @@ def test_refine_then_generate_with_separate_models(tmp_path, monkeypatch, litell
     assert "playful" in requests[-1][2]["prompt"]
     assert json.loads((tmp_path / "design.brief.json").read_text()) == saved
     assert "test-token" not in brief.read_text()
+
+
+def test_litellm_rejects_oversized_base64_candidate_before_decoding(monkeypatch):
+    monkeypatch.setattr("shapejourney.providers._MAX_IMAGE_BYTES", 128)
+    monkeypatch.setattr(
+        "shapejourney.providers._post_json",
+        lambda *args, **kwargs: {"data": [{"b64_json": "A" * 200}]},
+    )
+    provider = LiteLLMProvider("http://provider.test/v1", "test-key", "image-model")
+
+    with pytest.raises(ValueError, match="20 MiB"):
+        provider.generate("a silhouette", 1)
 
 
 @pytest.mark.skipif(not os.getenv("SHAPEJOURNEY_TEST_DOCKER"), reason="Docker integration is opt-in")

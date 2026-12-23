@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+import tempfile
+import uuid
+
+from PIL import Image
+
+from .api_store import CandidateNotReady, SQLiteStore
+from .artifact_storage import ArtifactStorage
+from .brief import Constraints, DesignBrief, validate_brief
+from .operations import OperationService, ProviderOutcomeUnknown, ProviderRejected, ProviderResult
+from .pipeline import process_candidate, write_processing_artifacts
+from .prompt import NEGATIVE_PROMPT, build_prompt
+from .providers import ImageProvider
+
+
+_ARTIFACT_FORMATS = {
+    "raw_image": "image/png",
+    "mask": "image/png",
+    "svg": "image/svg+xml",
+    "preview": "image/png",
+    "diagnostic": "image/png",
+    "report": "application/json",
+    "original_svg": "image/svg+xml",
+}
+_MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+
+
+class GenerationService:
+    def __init__(
+        self,
+        store: SQLiteStore,
+        artifacts: ArtifactStorage,
+        provider: ImageProvider | None,
+    ) -> None:
+        self.store = store
+        self.artifacts = artifacts
+        self.provider = provider
+        self.operations = OperationService(store)
+
+    def run_generation(self, generation_id: str) -> None:
+        generation = self.store.get_generation(generation_id)
+        if generation is None:
+            raise CandidateNotReady
+        operation_id = generation.get("operation_id")
+        if not isinstance(operation_id, str):
+            raise CandidateNotReady
+
+        def provider_call() -> ProviderResult:
+            if self.provider is None:
+                raise ProviderOutcomeUnknown("The image provider is unavailable.")
+            revision = self.store.get_brief_revision(
+                generation["session_id"],
+                generation["brief_revision"],
+            )
+            if revision is None:
+                raise CandidateNotReady
+            brief = self._brief(revision["brief"])
+            settings = generation["settings"]
+            prompt = build_prompt(brief) + "\n\nAvoid: " + NEGATIVE_PROMPT
+            try:
+                images = self.provider.generate(prompt, generation["candidate_count"])
+            except Exception as exc:
+                self.store.set_generation_state(
+                    generation_id,
+                    "outcome_unknown",
+                    "provider_outcome_unknown",
+                    "The image provider result could not be confirmed.",
+                )
+                raise ProviderOutcomeUnknown from exc
+            if not isinstance(images, list) or len(images) != generation["candidate_count"]:
+                self.store.set_generation_state(
+                    generation_id,
+                    "failed",
+                    "invalid_provider_response",
+                    "The image provider returned an unexpected number of candidates.",
+                )
+                raise ProviderRejected(
+                    "invalid_provider_response",
+                    "The image provider returned an unexpected number of candidates.",
+                )
+
+            try:
+                candidate_rows = generation["candidates"]
+                run_ids = []
+                for candidate, image in zip(candidate_rows, images):
+                    run_id = self._receive_candidate(candidate["id"], image, settings)
+                    if run_id is not None:
+                        run_ids.append(run_id)
+                for run_id in run_ids:
+                    self.run_processing(run_id)
+            except Exception as exc:
+                self.store.set_generation_state(
+                    generation_id,
+                    "outcome_unknown",
+                    "batch_processing_interrupted",
+                    "The accepted image batch could not be fully recorded.",
+                )
+                raise ProviderOutcomeUnknown from exc
+            self.store.set_generation_state(generation_id, "completed")
+            return ProviderResult(result_resource_id=generation_id)
+
+        started = self.operations.execute_reserved(operation_id, provider_call)
+        if not started:
+            self.store.set_generation_state(
+                generation_id,
+                "cancelled",
+                "cancelled_before_handoff",
+                "The generation was cancelled before provider handoff.",
+            )
+
+    def run_processing(self, run_id: str) -> None:
+        if not self.store.begin_processing_run(run_id):
+            return
+        run = self.store.get_processing_run(run_id)
+        if run is None:
+            raise CandidateNotReady
+        candidate = self.store.get_candidate_reference(run["candidate_id"])
+        if candidate is None or candidate["raw_artifact_id"] is None:
+            self.store.fail_processing_run(
+                run_id,
+                "candidate_image_unavailable",
+                "The saved candidate image is unavailable.",
+            )
+            return
+        artifact = self.store.get_artifact(candidate["raw_artifact_id"])
+        if artifact is None:
+            self.store.fail_processing_run(
+                run_id,
+                "candidate_image_unavailable",
+                "The saved candidate image is unavailable.",
+            )
+            return
+
+        try:
+            revision = self.store.get_brief_revision(
+                run["session_id"],
+                run["brief_revision"],
+            )
+            if revision is None:
+                raise CandidateNotReady
+            brief = self._brief(revision["brief"])
+            with Image.open(self.artifacts.path(artifact["id"])) as source:
+                image = source.copy()
+            settings = run["settings"]
+            processed = process_candidate(
+                brief,
+                image,
+                int(settings["threshold"]),
+                float(settings["min_detail_mm"]),
+                float(settings["min_cutout_mm"]),
+                bool(settings["close_small_cutouts"]),
+            )
+            with tempfile.TemporaryDirectory(dir=self.artifacts.root) as directory:
+                paths = write_processing_artifacts(
+                    processed,
+                    Path(directory) / "candidate.svg",
+                    settings,
+                )
+                artifact_records = [
+                    self._save_artifact(
+                        path.read_bytes(),
+                        kind,
+                        run["session_id"],
+                        run["generation_id"],
+                        run["candidate_id"],
+                        run["brief_revision"],
+                        run_id,
+                    )
+                    for kind, path in paths.items()
+                    if kind in _ARTIFACT_FORMATS
+                ]
+            self.store.complete_processing_run(
+                run_id,
+                artifact_records,
+                processed.report,
+            )
+        except Exception as exc:
+            self.store.fail_processing_run(
+                run_id,
+                "candidate_processing_failed",
+                f"{type(exc).__name__}: {exc}",
+            )
+
+    def _receive_candidate(
+        self,
+        candidate_id: str,
+        image: object,
+        settings: dict[str, object],
+    ) -> str | None:
+        run_id = f"run_{uuid.uuid4().hex}"
+        try:
+            if not isinstance(image, Image.Image):
+                raise ValueError("The provider returned an invalid image candidate.")
+            raw_image = BytesIO()
+            image.save(raw_image, format="PNG")
+            raw_bytes = raw_image.getvalue()
+            if len(raw_bytes) > _MAX_ARTIFACT_BYTES:
+                raise ValueError("The provider image exceeds the artifact size limit.")
+            candidate = self.store.get_candidate_reference(candidate_id)
+            if candidate is None:
+                raise CandidateNotReady
+            artifact = self._save_artifact(
+                raw_bytes,
+                "raw_image",
+                candidate["session_id"],
+                candidate["generation_id"],
+                candidate_id,
+                candidate["brief_revision"],
+                None,
+            )
+        except Exception as exc:
+            self.store.fail_candidate_arrival(
+                candidate_id,
+                run_id,
+                settings,
+                "candidate_arrival_failed",
+                f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        self.store.record_candidate_arrival(
+            candidate_id,
+            artifact,
+            run_id,
+            settings,
+        )
+        return run_id
+
+    def _save_artifact(
+        self,
+        content: bytes,
+        kind: str,
+        session_id: str,
+        generation_id: str,
+        candidate_id: str,
+        brief_revision: int,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        if len(content) > _MAX_ARTIFACT_BYTES:
+            raise ValueError("The processing artifact exceeds the size limit.")
+        artifact_id = uuid.uuid4().hex
+        self.artifacts.write(artifact_id, content)
+        content_type = _ARTIFACT_FORMATS[kind]
+        return {
+            "id": artifact_id,
+            "kind": kind,
+            "content_type": content_type,
+            "size_bytes": len(content),
+            "sha256": sha256(content).hexdigest(),
+            "relative_path": f"{artifact_id}.bin",
+            "session_id": session_id,
+            "generation_id": generation_id,
+            "candidate_id": candidate_id,
+            "run_id": run_id,
+            "brief_revision": brief_revision,
+        }
+
+    @staticmethod
+    def _brief(value: object) -> DesignBrief:
+        if not isinstance(value, dict):
+            raise ValueError("Stored brief must be an object.")
+        constraints = value.get("constraints")
+        if not isinstance(constraints, dict):
+            raise ValueError("Stored brief constraints must be an object.")
+        brief = DesignBrief(
+            subject=value.get("subject"),
+            characteristic_features=value.get("characteristic_features"),
+            pose_description=value.get("pose_description"),
+            style=value.get("style"),
+            constraints=Constraints(**constraints),
+            refinement=value.get("refinement"),
+        )
+        validate_brief(brief, require_approval=False)
+        return brief
