@@ -17,7 +17,8 @@ POSE DESCRIPTION:
 
 The subject must be identifiable from its outer contour without internal lines, color, texture, or facial details.
 Create a continuous, physically cuttable silhouette with a sturdy connection between all major parts.
-Use clean, confident, intentional shapes and harmonious proportions.
+{cutouts}
+Use clean, confident, intentional shapes and harmonious proportions. Requested style: {style}
 Output a solid pure black subject on a pure white background, flat and uniform, fully framed, with no gradients, shadows, textures, outlines, transparency, 3D effects, scenery, or text.
 Apply design priorities in this order: immediate visual recognition, clear anatomy, pleasing proportions, distinctive features, one connected cuttable silhouette, clean contours, removal of unnecessary details."""
 
@@ -30,4 +31,7 @@ def build_prompt(brief: DesignBrief) -> str:
         subject=brief.subject,
         features=features,
         pose=brief.pose_description,
+        style=brief.style,
+        cutouts=("Internal cutouts are permitted if they are large enough to cut."
+                 if brief.constraints.internal_cutouts else "Do not include any internal cutouts."),
     )

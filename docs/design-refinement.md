@@ -1,5 +1,18 @@
 # Design Refinement V1
 
+The Docker CLI implements this flow with `plotter-svg refine` and a separate
+LiteLLM chat model. See the [usage instructions](../README.md#run-with-docker).
+The user must approve the displayed brief before it is saved, and `generate
+--brief` verifies that approval. Questions, answers and the model alias are
+retained in the brief.
+
+The language model proposes questions and checks for semantic contradictions;
+these judgments are not deterministic and require user review. The local
+validator checks the brief's structure, approval, dimensions, cutting
+constraints and explicit conflicting left/right facing directions. Visual
+candidate ranking is not implemented; users can inspect and reprocess a
+candidate with `generate --input`.
+
 The Design Refinement Agent turns a short idea into an approved, structured
 design brief before the image model is called.
 

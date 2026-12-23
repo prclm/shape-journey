@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image, ImageDraw
 
+from shapejourney.brief import build_brief
 from shapejourney.cli import main
 from shapejourney.mask import extract_mask
 
@@ -72,6 +73,30 @@ def test_small_hole_and_attached_detail_warn_without_removal(tmp_path):
     assert any("Cutout" in warning for warning in report["warnings"])
     assert any("small detail or thin connection" in warning for warning in report["warnings"])
     assert np.asarray(Image.open(tmp_path / "design.mask.png"))[80, 170] == 0
+
+
+def test_disallowed_cutout_fails_without_removing_it(tmp_path):
+    source = tmp_path / "source.png"
+    raster(source, hole=True)
+    assert main(["generate", "--prompt", "square without holes", "--input", str(source),
+                 "--no-cutouts", "--output", str(tmp_path / "design.svg")]) == 1
+    report = json.loads((tmp_path / "design.report.json").read_text())
+    assert any("not allowed" in issue for issue in report["issues"])
+    assert report["hole_count"] == 1
+    assert "Do not include any internal cutouts" in (tmp_path / "design.prompt.txt").read_text()
+
+
+def test_approved_brief_cutout_constraint_is_enforced(tmp_path):
+    source = tmp_path / "source.png"
+    raster(source, hole=True)
+    brief = build_brief("square without holes", 120, 100)
+    brief.constraints.internal_cutouts = False
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(json.dumps(brief.to_dict()))
+    assert main(["generate", "--brief", str(brief_path), "--input", str(source),
+                 "--output", str(tmp_path / "design.svg")]) == 1
+    report = json.loads((tmp_path / "design.report.json").read_text())
+    assert any("not allowed" in issue for issue in report["issues"])
 
 
 def test_blank_image_fails_validation(tmp_path):

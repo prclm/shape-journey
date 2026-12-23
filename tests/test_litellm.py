@@ -25,7 +25,25 @@ def litellm():
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers["Authorization"], payload))
-            result = json.dumps({"data": [{"b64_json": encoded} for _ in range(payload["n"])]}).encode()
+            if self.path == "/v1/chat/completions":
+                context = json.loads(payload["messages"][1]["content"])
+                ready = bool(context["history"]) or context["force_final"]
+                content = {
+                    "ready": ready,
+                    "brief": {
+                        "subject": "baby stegosaurus",
+                        "characteristic_features": ["dorsal plates", "sturdy legs"],
+                        "pose_description": "sitting, facing left",
+                        "style": "playful",
+                        "internal_cutouts": True,
+                    },
+                    "question": "" if ready else "Which pose?",
+                    "choices": [] if ready else ["Sitting", "Standing", "Walking"],
+                    "validation_issues": [],
+                }
+                result = json.dumps({"choices": [{"message": {"content": json.dumps(content)}}]}).encode()
+            else:
+                result = json.dumps({"data": [{"b64_json": encoded} for _ in range(payload["n"])]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(result)))
@@ -64,6 +82,35 @@ def test_litellm_request_and_candidate_selection(tmp_path, monkeypatch, litellm)
     assert "test-token" not in (tmp_path / "design.settings.json").read_text()
 
 
+def test_refine_then_generate_with_separate_models(tmp_path, monkeypatch, litellm):
+    url, requests = litellm
+    monkeypatch.setenv("LITELLM_BASE_URL", url)
+    monkeypatch.setenv("LITELLM_API_KEY", "test-token")
+    monkeypatch.setenv("LITELLM_REFINEMENT_MODEL", "chat-model")
+    monkeypatch.setenv("LITELLM_IMAGE_MODEL", "image-model")
+    answers = iter(["A", "yes"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    brief = tmp_path / "approved.json"
+
+    assert main(["refine", "--prompt", "cute dinosaur", "--width", "85", "--height", "70",
+                 "--output", str(brief)]) == 0
+    assert [request[0] for request in requests] == ["/v1/chat/completions"] * 2
+    saved = json.loads(brief.read_text())
+    assert saved["refinement"]["user_approved"] is True
+    assert saved["refinement"]["history"][0]["answer"] == "A. Sitting"
+    assert saved["constraints"]["width_mm"] == 85
+    assert main(["generate", "--brief", str(brief), "--candidates", "1",
+                 "--output", str(tmp_path / "design.svg")]) == 0
+    assert requests[0][2]["model"] == "chat-model"
+    assert requests[-1][0] == "/v1/images/generations"
+    assert requests[-1][2]["model"] == "image-model"
+    assert "dorsal plates" in requests[-1][2]["prompt"]
+    assert "sitting, facing left" in requests[-1][2]["prompt"]
+    assert "playful" in requests[-1][2]["prompt"]
+    assert json.loads((tmp_path / "design.brief.json").read_text()) == saved
+    assert "test-token" not in brief.read_text()
+
+
 @pytest.mark.skipif(not os.getenv("SHAPEJOURNEY_TEST_DOCKER"), reason="Docker integration is opt-in")
 def test_docker_litellm_end_to_end(tmp_path, litellm):
     url, requests = litellm
@@ -79,3 +126,30 @@ def test_docker_litellm_end_to_end(tmp_path, litellm):
     assert requests[0][2]["model"] == "docker-model"
     assert (tmp_path / "design.svg").exists()
     assert json.loads((tmp_path / "design.report.json").read_text())["status"] == "review_required"
+
+
+@pytest.mark.skipif(not os.getenv("SHAPEJOURNEY_TEST_DOCKER"), reason="Docker integration is opt-in")
+def test_docker_refine_then_generate(tmp_path, litellm):
+    url, requests = litellm
+    docker = [
+        "docker", "run", "--rm", "-i", "--network", "host", "-v", f"{tmp_path}:/output",
+        "-e", f"LITELLM_BASE_URL={url}", "-e", "LITELLM_API_KEY=docker-token",
+        "-e", "LITELLM_REFINEMENT_MODEL=chat-model",
+        "-e", "LITELLM_IMAGE_MODEL=image-model", "shapejourney-mvp-test",
+    ]
+    refined = subprocess.run(
+        docker + ["refine", "--prompt", "cute dinosaur", "--output", "/output/approved.json"],
+        input="A\ny\n", text=True, capture_output=True, timeout=120,
+    )
+    assert refined.returncode == 0, refined.stderr + refined.stdout
+    generated = subprocess.run(
+        docker + ["generate", "--brief", "/output/approved.json", "--candidates", "1",
+                  "--output", "/output/design.svg"],
+        text=True, capture_output=True, timeout=120,
+    )
+    assert generated.returncode == 0, generated.stderr + generated.stdout
+    assert [request[0] for request in requests] == [
+        "/v1/chat/completions", "/v1/chat/completions", "/v1/images/generations",
+    ]
+    assert [request[2]["model"] for request in requests] == ["chat-model", "chat-model", "image-model"]
+    assert json.loads((tmp_path / "design.brief.json").read_text())["refinement"]["user_approved"] is True

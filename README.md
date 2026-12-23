@@ -9,16 +9,19 @@ preview and validation report. See [the roadmap](docs/roadmap.md) and
 ## Run with Docker
 
 Prerequisites: Docker with the Compose plugin and a LiteLLM proxy configured
-with an **image-generation** model. A chat-only model cannot generate images.
+with a chat model for refinement and an **image-generation** model for image
+generation. A chat-only model cannot generate images.
 
 ```bash
 cp .env.example .env
-# Edit .env and enter your LiteLLM URL, token and image-model alias.
+# Edit .env and enter your LiteLLM URL, token and model aliases.
 mkdir -p output
 docker compose build
 docker compose run --rm --user "$(id -u):$(id -g)" shapejourney \
-  generate --prompt "cute sitting stegosaurus, side view" \
-  --width 120 --height 100 --output /output/dinosaur.svg
+  refine --prompt "cute sitting stegosaurus" \
+  --width 120 --height 100 --output /output/dinosaur-brief.json
+docker compose run --rm --user "$(id -u):$(id -g)" shapejourney \
+  generate --brief /output/dinosaur-brief.json --output /output/dinosaur.svg
 ```
 
 `.env` is excluded from Git and the Docker build context. It is read by
@@ -29,18 +32,38 @@ Compose, not copied into the image:
 | `LITELLM_BASE_URL` | Proxy API base URL, normally ending in `/v1` |
 | `LITELLM_API_KEY` | LiteLLM bearer token |
 | `LITELLM_IMAGE_MODEL` | Image-generation model alias configured in LiteLLM |
+| `LITELLM_REFINEMENT_MODEL` | Chat model alias configured in LiteLLM |
 
-The configured endpoint must support `POST /images/generations`, the requested
-candidate count (`n`), and return images in `b64_json` or `url`. Use an address
+The proxy must support `POST /chat/completions` for refinement and
+`POST /images/generations` for generation. The image model must support the
+requested candidate count (`n`) and return images in `b64_json` or `url`.
+The chat model must return the requested JSON structure. Use an address
 reachable **from the container**; `localhost` inside a container refers to
 that container. The example uses `host.docker.internal` for a proxy running on
 the Docker host. Provider-specific availability and charges apply.
 
-The given prompt is treated as the user's approved brief; interactive refinement
-and semantic recognition scoring are future work. The default is three
-candidates; use `--candidates 1` if your model does not support batches.
+Refinement asks up to three questions, each with three options and free text.
+Respond with A, B, C, D or a natural-language answer, such as “decide for me”.
+Enter `done` (or `fertig`) to stop answering questions early. Review the
+proposed brief and explicitly approve it before it is saved; rejecting or
+cancelling does not write a brief. The saved JSON includes the original idea,
+answers and text model, and the generation command rejects unapproved briefs.
+Dimensions and cutting constraints cannot be overridden during generation:
+refine a new brief if they need to change. Check the proposed brief carefully;
+the model's interpretation and contradiction detection are not guaranteed.
+
+To skip refinement for an already-approved description, use
+`generate --prompt "..." --width 120 --height 100 --output /output/design.svg`.
+`--no-cutouts` prohibits internal cutouts for this direct-prompt workflow.
+This option, like dimensions, is instead taken from an approved JSON brief
+when using `--brief`.
+
+The default is three candidates; use `--candidates 1` if your model does not support batches.
 Selection is based on technical checks only. Inspect the saved candidates
-yourself: technical simplicity does not establish visual quality.
+yourself: technical simplicity does not establish visual quality. To process a
+different saved candidate, run `generate` again with `--input` pointing to its
+PNG and the same approved `--brief`. Semantic recognition scoring is not
+implemented.
 
 To process an existing image without LiteLLM, place it in `output/`:
 
@@ -67,7 +90,8 @@ For `dinosaur.svg`, the output directory contains:
 Potrace uses `--turdsize 0 --alphamax 1 --opttolerance 0.2`. The mask preserves
 disconnected components rather than silently deleting details. The report
 checks connectedness, closed SVG paths and approximate cutout/fragile-feature
-sizes. Size checks operate on the raster and are not guarantees; the SVG is not
+sizes. A cutout prohibited by the brief fails validation rather than being
+silently removed. Size checks operate on the raster and are not guarantees; the SVG is not
 checked for all self-intersections or overlapping cuts. Visual recognition and
 cutability require manual review, even when the CLI exits successfully. A
 failed technical check exits with status 1; input or processing errors exit 2.

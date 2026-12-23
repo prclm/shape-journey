@@ -6,7 +6,7 @@ from pathlib import Path
 import cairosvg
 from PIL import Image
 
-from .brief import DesignBrief
+from .brief import DesignBrief, validate_brief
 from .mask import extract_mask
 from .prompt import NEGATIVE_PROMPT, build_prompt
 from .providers import ImageProvider
@@ -19,6 +19,7 @@ def generate(
     threshold: int = 128, min_detail_mm: float = 1.0, min_cutout_mm: float = 1.0,
     provider_name: str = "litellm", model: str | None = None,
 ) -> dict:
+    validate_brief(brief)
     prompt = build_prompt(brief) + "\n\nAvoid: " + NEGATIVE_PROMPT
     candidates = provider.generate(prompt, candidate_count)
     if len(candidates) != candidate_count:
@@ -31,7 +32,7 @@ def generate(
         mask = extract_mask(image, threshold)
         svg = vectorize(mask, brief.constraints.width_mm, brief.constraints.height_mm)
         report = validate_svg(svg, mask, brief.constraints.width_mm, brief.constraints.height_mm,
-                              min_detail_mm, min_cutout_mm)
+                              min_detail_mm, min_cutout_mm, brief.constraints.internal_cutouts)
         evaluated.append((index, mask, svg, report))
 
     index, mask, svg, report = min(

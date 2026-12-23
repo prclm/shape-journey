@@ -7,9 +7,10 @@ import os
 import sys
 from pathlib import Path
 
-from .brief import build_brief
+from .brief import build_brief, load_brief, validate_brief
 from .pipeline import generate
-from .providers import FileProvider, LiteLLMProvider
+from .providers import FileProvider, ImageProvider, LiteLLMChatProvider, LiteLLMProvider
+from .refinement import refine_step
 
 
 def positive_float(value: str) -> float:
@@ -22,12 +23,23 @@ def positive_float(value: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="plotter-svg")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    refine_parser = commands.add_parser("refine", help="Interactively refine and approve a design brief")
+    refine_parser.add_argument("--prompt", required=True, help="Initial design idea")
+    refine_parser.add_argument("--width", type=positive_float, default=120, help="Canvas width in mm")
+    refine_parser.add_argument("--height", type=positive_float, default=100, help="Canvas height in mm")
+    refine_parser.add_argument("--output", type=Path, required=True, help="Approved JSON brief")
+
     generate_parser = commands.add_parser("generate", help="Generate a one-color SVG")
-    generate_parser.add_argument("--prompt", required=True, help="Approved design description")
-    generate_parser.add_argument("--width", type=positive_float, default=120, help="Canvas width in mm")
-    generate_parser.add_argument("--height", type=positive_float, default=100, help="Canvas height in mm")
+    source = generate_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--prompt", help="Already approved design description")
+    source.add_argument("--brief", type=Path, help="Approved JSON brief from refine")
+    generate_parser.add_argument("--width", type=positive_float, help="Canvas width in mm (default: 120)")
+    generate_parser.add_argument("--height", type=positive_float, help="Canvas height in mm (default: 100)")
     generate_parser.add_argument("--output", type=Path, required=True, help="Output SVG file")
     generate_parser.add_argument("--input", type=Path, help="Use a local raster instead of LiteLLM")
+    generate_parser.add_argument("--no-cutouts", action="store_true",
+                                 help="Disallow cutouts when generating from --prompt")
     generate_parser.add_argument("--candidates", type=int, default=None)
     generate_parser.add_argument("--threshold", type=int, default=128)
     generate_parser.add_argument("--min-detail-mm", type=positive_float, default=1.0)
@@ -35,40 +47,124 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _require_env(parser: argparse.ArgumentParser, model_key: str) -> tuple[str, str, str]:
+    keys = ("LITELLM_BASE_URL", "LITELLM_API_KEY", model_key)
+    missing = [key for key in keys if not os.environ.get(key, "").strip()]
+    if missing:
+        parser.error("Missing environment variables: " + ", ".join(missing))
+    return os.environ[keys[0]], os.environ[keys[1]], os.environ[keys[2]]
+
+
+def _refine(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not args.prompt.strip():
         parser.error("--prompt must not be empty")
+    if args.output.suffix.lower() != ".json":
+        parser.error("--output must be a JSON filename")
+    base_url, api_key, model = _require_env(parser, "LITELLM_REFINEMENT_MODEL")
+    provider = LiteLLMChatProvider(base_url, api_key, model)
+    history: list[dict[str, object]] = []
+    force_final = False
+    while True:
+        step = refine_step(provider, args.prompt, args.width, args.height, history, force_final)
+        if step.ready:
+            break
+        print(f"\n{step.question}")
+        for label, choice in zip(("A", "B", "C"), step.choices):
+            print(f"{label}. {choice}")
+        print("D. My own description")
+        print("Type 'done' to finish questions, or answer in your own words.")
+        while True:
+            answer = input("> ").strip()
+            if answer:
+                break
+            print("Please enter an answer.")
+        if answer.casefold() in {"done", "finish", "fertig"}:
+            force_final = True
+            continue
+        if answer.upper() == "D":
+            while True:
+                answer = input("Your description: ").strip()
+                if answer:
+                    break
+                print("Please enter an answer.")
+        elif answer.upper() in {"A", "B", "C"}:
+            label = answer.upper()
+            answer = f"{label}. {step.choices[ord(label) - ord('A')]}"
+        history.append({"question": step.question, "choices": step.choices, "answer": answer})
+        force_final = len(history) >= 3
+
+    step.brief.refinement = {
+        "completed": True,
+        "user_approved": False,
+        "original_idea": args.prompt,
+        "model": model,
+        "history": history,
+    }
+    print("\nProposed design brief:")
+    print(json.dumps(step.brief.to_dict(), indent=2, ensure_ascii=False))
+    while True:
+        answer = input("Approve this brief? [y/n] ").strip().casefold()
+        if answer in {"n", "no", "nein"}:
+            print("Brief not approved; no file was written.")
+            return 1
+        if answer in {"y", "yes", "j", "ja"}:
+            break
+        print("Please answer y or n.")
+    step.brief.refinement["user_approved"] = True
+    validate_brief(step.brief)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(step.brief.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Approved brief saved to {args.output}")
+    return 0
+
+
+def _generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.output.suffix.lower() != ".svg":
         parser.error("--output must be an SVG filename")
     if not 0 <= args.threshold <= 255:
         parser.error("--threshold must be between 0 and 255")
+    if args.brief:
+        if args.width is not None or args.height is not None or args.no_cutouts:
+            parser.error("--width, --height and --no-cutouts cannot override an approved brief")
+        brief = load_brief(args.brief)
+    else:
+        if not args.prompt.strip():
+            parser.error("--prompt must not be empty")
+        brief = build_brief(args.prompt, args.width or 120, args.height or 100)
+        brief.constraints.internal_cutouts = not args.no_cutouts
     count = args.candidates if args.candidates is not None else (1 if args.input else 3)
     if count < 1:
         parser.error("--candidates must be at least 1")
-    try:
-        model = None
-        if args.input:
-            if count != 1:
-                parser.error("--input supports exactly one candidate")
-            provider = FileProvider(args.input)
-            provider_name = "file"
-        else:
-            missing = [key for key in ("LITELLM_BASE_URL", "LITELLM_API_KEY", "LITELLM_IMAGE_MODEL")
-                       if not os.environ.get(key, "").strip()]
-            if missing:
-                parser.error("Missing environment variables: " + ", ".join(missing))
-            model = os.environ["LITELLM_IMAGE_MODEL"]
-            provider = LiteLLMProvider(os.environ["LITELLM_BASE_URL"], os.environ["LITELLM_API_KEY"], model)
-            provider_name = "litellm"
-        report = generate(
-            build_brief(args.prompt, args.width, args.height), provider, args.output, count,
-            args.threshold, args.min_detail_mm, args.min_cutout_mm, provider_name, model,
-        )
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
+    model = None
+    provider: ImageProvider
+    if args.input:
+        if count != 1:
+            parser.error("--input supports exactly one candidate")
+        provider = FileProvider(args.input)
+        provider_name = "file"
+    else:
+        base_url, api_key, model = _require_env(parser, "LITELLM_IMAGE_MODEL")
+        provider = LiteLLMProvider(base_url, api_key, model)
+        provider_name = "litellm"
+    report = generate(
+        brief, provider, args.output, count, args.threshold, args.min_detail_mm,
+        args.min_cutout_mm, provider_name, model,
+    )
     print(json.dumps({"output": str(args.output), "status": report["status"],
                       "issues": report["issues"], "warnings": report["warnings"]}, indent=2))
     return 0 if report["passed"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "refine":
+            return _refine(args, parser)
+        return _generate(args, parser)
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled; no brief was approved.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2

@@ -9,7 +9,7 @@ import numpy as np
 
 def validate_svg(
     svg: str, mask: np.ndarray, width_mm: float, height_mm: float,
-    min_detail_mm: float, min_cutout_mm: float,
+    min_detail_mm: float, min_cutout_mm: float, allow_cutouts: bool = True,
 ) -> dict:
     issues: list[str] = []
     warnings: list[str] = []
@@ -49,6 +49,8 @@ def validate_svg(
                 holes.append(round(size, 3))
                 if size < min_cutout_mm:
                     warnings.append(f"Cutout bounding box is approximately {size:.2f} mm, below {min_cutout_mm:g} mm")
+    if holes and not allow_cutouts:
+        issues.append(f"Internal cutouts are not allowed by the brief; found {len(holes)}")
 
     kernel_size = max(1, int(np.ceil(min_detail_mm / scale)))
     if kernel_size > 1 and np.any(mask):
