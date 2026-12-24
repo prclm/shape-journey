@@ -212,6 +212,17 @@ choice/free-text answer or request early completion:
 {"finish_early":true}
 ```
 
+To include reference images in the refinement step, send the `reference_ids` field:
+
+```json
+{"answer":"A. Sitting","reference_ids":["ref_123","ref_456"]}
+```
+
+`reference_ids` is an optional array of strings. It must be distinct and contain only
+reference IDs currently linked to this session. The API validates that IDs are
+non-empty strings and unique. Include up to `max_references` as reported by
+`GET /api/v1/sessions/{session_id}/refinement/capability`.
+
 The response is `202 Accepted` with a `Location` for the durable refinement
 operation. Each successful step creates a new immutable, unapproved brief
 revision. The operation's `result_resource_id` identifies the new revision;
@@ -245,7 +256,33 @@ the provider. Replays do not repeat the call. If the provider result is
 uncertain, the operation remains `outcome_unknown` and is not retried
 automatically.
 
-### Change a brief
+### Get refinement vision capability
+
+```http
+GET /api/v1/sessions/{session_id}/refinement/capability
+```
+
+Returns the refinement vision capability for this session:
+
+```json
+{
+  "refinement_vision": {
+    "state": "supported",
+    "reason": "configured_limits_available",
+    "max_references": 4,
+    "max_image_bytes": 4194304,
+    "formats": ["image/png", "image/jpeg"],
+    "max_width_mm": 200,
+    "max_height_mm": 200
+  }
+}
+```
+
+`state` is `supported`, `unsupported`, or `unknown`. `reason` explains the state.
+`max_references` is the maximum number of reference images allowed. `max_image_bytes`
+is the maximum size per image. `formats` lists supported upload formats.
+`max_width_mm` and `max_height_mm` are the maximum image dimensions in millimeters.
+These limits reflect the configured service and provider constraints.
 
 ```http
 PATCH /api/v1/sessions/{session_id}/brief

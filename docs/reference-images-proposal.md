@@ -119,6 +119,15 @@ Example response:
       "max_pixels": null,
       "max_request_bytes": null
     },
+    "refinement_vision": {
+      "state": "supported",
+      "reason": "configured_limits_available",
+      "max_references": 4,
+      "max_image_bytes": 4194304,
+      "formats": ["image/png", "image/jpeg"],
+      "max_width_mm": 200,
+      "max_height_mm": 200
+    },
     "limits": {
       "upload_bytes": 1048576,
       "formats": ["image/png", "image/jpeg"],
@@ -159,6 +168,11 @@ reference-based generation. The server validates again at acceptance and
 immediately before handoff. Pin the route configuration identity at acceptance;
 if it changes before handoff, fail without calling a provider. An unsupported
 or unknown route likewise fails without a call, never by dropping references.
+
+`refinement_vision` has the same structure as `generation` but for refinement
+instead of generation. It uses the same underlying reference image infrastructure
+and respects the same configured limits. Refinement vision capability is
+independent from generation capability and may have different provider support.
 
 ### Upload and list references
 
