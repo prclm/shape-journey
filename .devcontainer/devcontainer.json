@@ -1,0 +1,24 @@
+{
+    "name": "OpenPlotter - Codespace",
+    // "image":"mcr.microsoft.com/devcontainers/universal:2",
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    "remoteUser": "codespace",
+    "features": {
+        "ghcr.io/tailscale/codespace/tailscale": {}
+    },
+    "runArgs": [
+        "--device=/dev/net/tun"
+    ],
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "GitHub.copilot",
+                "GitHub.copilot-chat",
+                "hverlin.mise-vscode"
+            ]
+        }
+    },
+    "postCreateCommand": "mise install"
+}

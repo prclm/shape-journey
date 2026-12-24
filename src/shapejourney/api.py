@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from typing import NoReturn
 import uuid
 
 from fastapi import BackgroundTasks, Body, FastAPI, Header, Request, Response
@@ -31,6 +32,7 @@ from .api_store import (
     ProcessingRunActive,
     ProviderOutcomeNotUnknown,
     RefinementProviderUnavailable,
+    RefinementReferenceError,
     RefinementStateConflict,
     SQLiteStore,
     SessionNotFound,
@@ -45,6 +47,18 @@ from .brief import Constraints, DesignBrief, validate_brief
 from .generation_service import GenerationService
 from .deletion_service import DeletionService
 from .providers import ImageProvider, LiteLLMChatProvider, LiteLLMProvider
+from .prompt import NEGATIVE_PROMPT, build_prompt
+from .reference_images import (
+    ReferenceError,
+    ReferenceLimits,
+    check_reference_quota,
+    normalize_image,
+    prepare_reference_request,
+    reference_capability,
+    reference_snapshot,
+    remove_unreferenced_images,
+    refinement_vision_capability,
+)
 from .refinement import ChatProvider
 from .refinement_service import RefinementService
 
@@ -64,26 +78,30 @@ class APIError(Exception):
 
 
 class RequestBodyLimitMiddleware:
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int, upload_max_bytes: int) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.upload_max_bytes = upload_max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not scope["path"].startswith("/api/"):
             await self.app(scope, receive, send)
             return
 
+        limit = self.max_bytes
+        if scope["method"] == "POST" and re.fullmatch(r"/api/v1/sessions/[^/]+/references", scope["path"]):
+            limit = self.upload_max_bytes
         content_length = next(
             (value for name, value in scope.get("headers", []) if name.lower() == b"content-length"),
             None,
         )
         if content_length is not None:
             try:
-                if int(content_length) > self.max_bytes:
-                    await self._reject(send)
+                if int(content_length) > limit:
+                    await self._reject(send, limit)
                     return
             except ValueError:
-                await self._reject(send)
+                await self._reject(send, limit)
                 return
 
         chunks = bytearray()
@@ -92,8 +110,8 @@ class RequestBodyLimitMiddleware:
             if message["type"] == "http.disconnect":
                 return
             chunk = message.get("body", b"")
-            if len(chunks) + len(chunk) > self.max_bytes:
-                await self._reject(send)
+            if len(chunks) + len(chunk) > limit:
+                await self._reject(send, limit)
                 return
             chunks.extend(chunk)
             if not message.get("more_body", False):
@@ -111,8 +129,10 @@ class RequestBodyLimitMiddleware:
 
         await self.app(scope, replay_body, send)
 
-    async def _reject(self, send: Send) -> None:
-        body = b'{"error":{"code":"request_too_large","message":"Request body exceeds 1048576 bytes."}}'
+    async def _reject(self, send: Send, limit: int) -> None:
+        body = json.dumps({
+            "error": {"code": "request_too_large", "message": f"Request body exceeds {limit} bytes."},
+        }).encode("utf-8")
         await send({
             "type": "http.response.start",
             "status": 413,
@@ -279,6 +299,22 @@ def _set_etag(response: Response, prefix: str, version: int) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
+def _litellm_reference_settings() -> tuple[bool, int, int]:
+    enabled = os.environ.get("SHAPEJOURNEY_LITELLM_REFERENCE_EDITS", "false").strip().lower()
+    if enabled not in {"true", "false"}:
+        raise ValueError("SHAPEJOURNEY_LITELLM_REFERENCE_EDITS must be true or false.")
+    counts = []
+    for name, maximum in (
+        ("SHAPEJOURNEY_LITELLM_REFERENCE_MAX_COUNT", 256),
+        ("SHAPEJOURNEY_LITELLM_REFERENCE_MAX_CANDIDATES", 3),
+    ):
+        value = os.environ.get(name, "1")
+        if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= maximum:
+            raise ValueError(f"{name} must be an integer from 1 to {maximum}.")
+        counts.append(int(value))
+    return enabled == "true", counts[0], counts[1]
+
+
 def _configured_image_provider() -> ImageProvider:
     base_url = os.environ.get("LITELLM_BASE_URL", "").strip()
     api_key = os.environ.get("LITELLM_API_KEY", "").strip()
@@ -289,8 +325,24 @@ def _configured_image_provider() -> ImageProvider:
             "image_provider_unavailable",
             "Image generation is not configured for this service.",
         )
+    if (
+        api_key == "replace-me"
+        or model == "your-image-model"
+        or any("${" in value for value in (base_url, api_key, model))
+    ):
+        raise APIError(
+            503,
+            "image_provider_unavailable",
+            "The image provider configuration contains unresolved placeholders.",
+        )
     try:
-        return LiteLLMProvider(base_url, api_key, model)
+        enabled, max_count, max_candidates = _litellm_reference_settings()
+        return LiteLLMProvider(
+            base_url, api_key, model,
+            reference_edits_enabled=enabled,
+            reference_max_count=max_count,
+            reference_max_candidates=max_candidates,
+        )
     except ValueError as exc:
         raise APIError(
             503,
@@ -341,6 +393,8 @@ def create_app(
     artifact_storage: ArtifactStorage | None = None,
     chat_provider: ChatProvider | None = None,
 ) -> FastAPI:
+    reference_limits = ReferenceLimits.from_environment()
+    _litellm_reference_settings()
     if store is None:
         data_dir = Path(os.environ.get(
             "SHAPEJOURNEY_DATA_DIR",
@@ -374,12 +428,26 @@ def create_app(
         description="Private API for Shape Journey sessions and immutable brief revisions.",
         lifespan=lifespan,
     )
-    app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_048_576)
+    app.add_middleware(
+        RequestBodyLimitMiddleware, max_bytes=1_048_576, upload_max_bytes=reference_limits.upload_bytes,
+    )
     app.state.store = store
     app.state.artifact_storage = artifact_storage
     app.state.deletion_service = deletion_service
     app.state.image_provider = image_provider
     app.state.chat_provider = chat_provider
+
+    @app.exception_handler(ReferenceError)
+    async def handle_reference_error(_: Request, exc: ReferenceError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={
+            "error": {"code": exc.code, "message": exc.message},
+        })
+
+    @app.exception_handler(RefinementReferenceError)
+    async def handle_refinement_reference_error(_: Request, exc: RefinementReferenceError) -> JSONResponse:
+        return JSONResponse(status_code=exc.args[0], content={
+            "error": {"code": exc.args[1], "message": exc.args[2]},
+        })
 
     @app.exception_handler(APIError)
     async def handle_api_error(_: Request, exc: APIError) -> JSONResponse:
@@ -617,6 +685,259 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/v1/capabilities")
+    def capabilities() -> dict[str, object]:
+        provider = image_provider
+        configuration_error = None
+        if provider is None:
+            try:
+                provider = _configured_image_provider()
+            except APIError as exc:
+                configuration_error = exc
+                provider = None
+        generation_capability = reference_capability(provider, reference_limits)
+        if configuration_error is not None:
+            generation_capability["reason"] = "image_provider_unavailable"
+        
+        # Include refinement vision capability
+        refinement_vision = refinement_vision_capability(reference_limits)
+        
+        return {"reference_images": {
+            "contract": "reference-images-v1",
+            "storage": "available",
+            "generation": generation_capability,
+            "refinement_vision": refinement_vision,
+            "limits": reference_limits.snapshot(),
+        }}
+
+    def reference_session(
+        connection: sqlite3.Connection, session_id: str, expected_version: int,
+    ) -> sqlite3.Row:
+        session = connection.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if session is None:
+            raise SessionNotFound
+        if session["session_version"] != expected_version:
+            raise StaleSession
+        if session["deletion_state"] != "active":
+            raise SessionDeleting
+        return session
+
+    def missing_reference(reference_id: str) -> NoReturn:
+        if store.is_deleted_resource("reference", reference_id):
+            raise APIError(410, "reference_deleted", "The reference was deleted.")
+        raise APIError(404, "reference_not_found", "The reference does not exist.")
+
+    @app.post("/api/v1/sessions/{session_id}/references")
+    async def upload_reference(
+        session_id: str,
+        request: Request,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        version = _required_match(if_match, "session")
+        body = await request.body()
+        content_type = request.headers.get("content-type", "")
+        target = f"/api/v1/sessions/{session_id}/references"
+        fingerprint = _fingerprint("POST", target, {
+            "content_type": content_type, "length": len(body), "sha256": hashlib.sha256(body).hexdigest(),
+        }, if_match)
+        reference_id = f"ref_{uuid.uuid4().hex}"
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            reference_session(connection, session_id, version)
+            image = normalize_image(body, content_type, reference_limits)
+            check_reference_quota(connection, session_id, image.digest, len(image.content), reference_limits)
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO reference_images (sha256, content, width, height, size_bytes)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (image.digest, image.content, image.width, image.height, len(image.content)),
+            )
+            now = _now()
+            connection.execute(
+                "INSERT INTO session_references (id, session_id, image_sha256, created_at) VALUES (?, ?, ?, ?)",
+                (reference_id, session_id, image.digest, now),
+            )
+            store._bump_session_version(connection, session_id, now)
+            result = reference_snapshot(connection, reference_id)
+            assert result is not None
+            return StoredResponse(201, result)
+
+        result, _ = await asyncio.to_thread(
+            store.execute_idempotently, key, "POST", target, fingerprint, mutation,
+        )
+        return JSONResponse(status_code=201, content=result.body, headers={
+            "ETag": f'"session-{result.body["session_version"]}"',
+            "Location": f'/api/v1/references/{result.body["id"]}',
+        })
+
+    @app.get("/api/v1/sessions/{session_id}/references")
+    def list_references(session_id: str, response: Response) -> dict[str, object]:
+        with store._connect() as connection:
+            connection.execute("BEGIN")
+            session = connection.execute(
+                "SELECT session_version FROM sessions WHERE id = ?", (session_id,),
+            ).fetchone()
+            if session is None:
+                raise SessionNotFound
+            rows = connection.execute(
+                "SELECT id FROM session_references WHERE session_id = ? ORDER BY created_at, rowid",
+                (session_id,),
+            ).fetchall()
+            references = [reference_snapshot(connection, row["id"]) for row in rows]
+            _set_etag(response, "session", session["session_version"])
+        response.headers["Cache-Control"] = "no-store"
+        return {"references": references}
+
+    @app.get("/api/v1/references/{reference_id}")
+    def get_reference(reference_id: str, response: Response) -> dict[str, object]:
+        with store._connect() as connection:
+            result = reference_snapshot(connection, reference_id)
+        if result is None:
+            missing_reference(reference_id)
+        _set_etag(response, "session", int(result["session_version"]))
+        response.headers["Cache-Control"] = "no-store"
+        return result
+
+    def image_response(row: sqlite3.Row) -> Response:
+        content = row["content"]
+        if len(content) != row["size_bytes"] or hashlib.sha256(content).hexdigest() != row["sha256"]:
+            raise APIError(410, "reference_image_corrupt", "The stored reference image failed its integrity check.")
+        return Response(content, media_type="image/png", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.get("/api/v1/references/{reference_id}/image")
+    def get_reference_image(reference_id: str) -> Response:
+        with store._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT i.* FROM session_references r
+                LEFT JOIN reference_images i ON r.image_sha256 = i.sha256 WHERE r.id = ?
+                """,
+                (reference_id,),
+            ).fetchone()
+        if row is None:
+            missing_reference(reference_id)
+        if row["sha256"] is None:
+            raise APIError(410, "reference_image_corrupt", "The reference image is missing.")
+        return image_response(row)
+
+    @app.post("/api/v1/sessions/{session_id}/references/copies")
+    def copy_reference(
+        session_id: str,
+        body: dict[str, object],
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        key = _required_idempotency_key(idempotency_key)
+        version = _required_match(if_match, "session")
+        if set(body) != {"source_reference_id"} or not isinstance(body["source_reference_id"], str):
+            raise APIError(422, "invalid_request", "Provide a source_reference_id.")
+        source_id = body["source_reference_id"]
+        target = f"/api/v1/sessions/{session_id}/references/copies"
+        fingerprint = _fingerprint("POST", target, body, if_match)
+        reference_id = f"ref_{uuid.uuid4().hex}"
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            reference_session(connection, session_id, version)
+            image = connection.execute(
+                """
+                SELECT i.* FROM session_references r LEFT JOIN reference_images i ON r.image_sha256 = i.sha256
+                JOIN sessions s ON s.id = r.session_id WHERE r.id = ? AND s.deletion_state = 'active'
+                """,
+                (source_id,),
+            ).fetchone()
+            if image is None:
+                deleted = connection.execute(
+                    "SELECT 1 FROM deleted_resources WHERE kind = 'reference' AND resource_id = ?",
+                    (source_id,),
+                ).fetchone()
+                if deleted is not None:
+                    raise ReferenceError(410, "reference_deleted", "The source reference was deleted.")
+                raise ReferenceError(404, "reference_not_found", "The source reference is not available.")
+            if image["sha256"] is None:
+                raise ReferenceError(410, "reference_image_corrupt", "The source image is missing.")
+            if len(image["content"]) != image["size_bytes"] or hashlib.sha256(image["content"]).hexdigest() != image["sha256"]:
+                raise ReferenceError(410, "reference_image_corrupt", "The source image failed its integrity check.")
+            check_reference_quota(connection, session_id, image["sha256"], image["size_bytes"], reference_limits)
+            now = _now()
+            connection.execute(
+                "INSERT INTO session_references (id, session_id, image_sha256, created_at) VALUES (?, ?, ?, ?)",
+                (reference_id, session_id, image["sha256"], now),
+            )
+            store._bump_session_version(connection, session_id, now)
+            result = reference_snapshot(connection, reference_id)
+            assert result is not None
+            return StoredResponse(201, result)
+
+        result, _ = store.execute_idempotently(key, "POST", target, fingerprint, mutation)
+        return JSONResponse(status_code=201, content=result.body, headers={
+            "ETag": f'"session-{result.body["session_version"]}"',
+            "Location": f'/api/v1/references/{result.body["id"]}',
+        })
+
+    @app.delete("/api/v1/references/{reference_id}")
+    async def delete_reference(
+        reference_id: str,
+        request: Request,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> Response:
+        if await request.body():
+            raise APIError(422, "invalid_request", "Reference deletion does not accept a request body.")
+        key = _required_idempotency_key(idempotency_key)
+        version = _required_match(if_match, "session")
+        target = f"/api/v1/references/{reference_id}"
+        fingerprint = _fingerprint("DELETE", target, {}, if_match)
+
+        def mutation(connection: sqlite3.Connection) -> StoredResponse:
+            ref = connection.execute(
+                "SELECT session_id FROM session_references WHERE id = ?", (reference_id,),
+            ).fetchone()
+            if ref is None:
+                deleted = connection.execute(
+                    "SELECT 1 FROM deleted_resources WHERE kind = 'reference' AND resource_id = ?",
+                    (reference_id,),
+                ).fetchone()
+                if deleted is not None:
+                    raise ReferenceError(410, "reference_deleted", "The reference was deleted.")
+                raise ReferenceError(404, "reference_not_found", "The reference does not exist.")
+            session_id = ref["session_id"]
+            reference_session(connection, session_id, version)
+            connection.execute("DELETE FROM session_references WHERE id = ?", (reference_id,))
+            connection.execute(
+                "UPDATE sessions SET session_version = session_version + 1 WHERE id = ?", (session_id,),
+            )
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO deleted_resources (kind, resource_id, deletion_operation_id, deleted_at)
+                VALUES ('reference', ?, ?, ?)
+                """,
+                (reference_id, f"unlink_{uuid.uuid4().hex}", _now()),
+            )
+            connection.execute(
+                """
+                UPDATE idempotency_records SET response_status = 410, response_json = '{}'
+                WHERE instr(response_json, ?) > 0
+                  AND target_path IN (?, ?)
+                """,
+                (
+                    reference_id,
+                    f"/api/v1/sessions/{session_id}/references",
+                    f"/api/v1/sessions/{session_id}/references/copies",
+                ),
+            )
+            remove_unreferenced_images(connection)
+            return StoredResponse(204, {"session_version": version + 1})
+
+        result, _ = await asyncio.to_thread(
+            store.execute_idempotently, key, "DELETE", target, fingerprint, mutation,
+        )
+        return Response(status_code=204, headers={"ETag": f'"session-{result.body["session_version"]}"'})
+
     @app.post("/api/v1/sessions")
     def create_session(
         body: dict[str, object],
@@ -715,6 +1036,33 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return result
 
+
+    @app.get("/api/v1/sessions/{session_id}/refinement/capability")
+    def get_refinement_capability(session_id: str) -> dict[str, object]:
+        """Get the refinement vision capability for this session."""
+        # Verify session exists and is active
+        if store.is_deleted_resource("session", session_id):
+            raise APIError(410, "session_deleted", "The session was deleted.")
+        
+        # Check if session exists
+        try:
+            with store._connect() as connection:
+                session = connection.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+                if session is None:
+                    raise APIError(404, "session_not_found", "The session does not exist.")
+                if session["deletion_state"] != "active":
+                    raise APIError(410, "session_deleting", "The session is being deleted.")
+        except APIError:
+            raise
+        except Exception as exc:
+            raise APIError(500, "internal_error", f"Failed to verify session: {exc}")
+        
+        capability = refinement_vision_capability(reference_limits)
+        return {"refinement_vision": capability}
+
+
     @app.post("/api/v1/sessions/{session_id}/refinement")
     def refine_session(
         session_id: str,
@@ -726,7 +1074,21 @@ def create_app(
     ) -> JSONResponse:
         key = _required_idempotency_key(idempotency_key)
         expected_version = _required_match(if_match, "session")
-        unexpected = set(body) - {"answer", "finish_early"}
+        
+        # Extract and validate reference_ids
+        reference_ids = body.get("reference_ids")
+        if reference_ids is not None:
+            if not isinstance(reference_ids, list):
+                raise APIError(422, "invalid_request", "reference_ids must be an array.")
+            if len(reference_ids) == 0:
+                raise APIError(422, "invalid_request", "reference_ids array is empty.")
+            if len(reference_ids) != len(set(reference_ids)):
+                raise APIError(422, "invalid_request", "reference_ids contains duplicate IDs.")
+            for ref_id in reference_ids:
+                if not isinstance(ref_id, str) or not ref_id.strip():
+                    raise APIError(422, "invalid_request", "Each reference_id must be a non-empty string.")
+        
+        unexpected = set(body) - {"answer", "finish_early", "reference_ids"}
         if unexpected:
             raise APIError(422, "invalid_request", f"Unexpected field: {sorted(unexpected)[0]}.")
         answer = body.get("answer")
@@ -757,6 +1119,25 @@ def create_app(
 
         target = f"/api/v1/sessions/{session_id}/refinement"
         fingerprint = _fingerprint("POST", target, body, if_match)
+        
+        # Check refinement vision capability if images are selected
+        if reference_ids is not None and len(reference_ids) > 0:
+            capability = refinement_vision_capability(reference_limits)
+            if capability["state"] != "supported":
+                raise APIError(
+                    409,
+                    "refinement_vision_unavailable",
+                    f"Refinement vision is {capability['state']}: {capability['reason']}",
+                )
+            # Check if too many references selected
+            max_refs = capability.get("max_references")
+            if isinstance(max_refs, int) and len(reference_ids) > max_refs:
+                raise APIError(
+                    422,
+                    "invalid_request",
+                    f"Cannot select more than {max_refs} reference images.",
+                )
+        
         result, replayed = store.reserve_refinement(
             key,
             target,
@@ -766,6 +1147,7 @@ def create_app(
             answer,
             finish_early,
             provider_available=provider is not None,
+            reference_ids=reference_ids,
         )
         operation_id = result.body.get("operation_id")
         revision = result.body.get("base_brief_revision")
@@ -786,6 +1168,7 @@ def create_app(
                 brief_snapshot,
                 answer,
                 finish_early,
+                reference_ids,
             )
         _set_etag(response, "operation", int(result.body["operation_version"]))
         response.headers["Location"] = f"/api/v1/operations/{operation_id}"
@@ -940,7 +1323,7 @@ def create_app(
     ) -> JSONResponse:
         key = _required_idempotency_key(idempotency_key)
         expected_version = _required_match(if_match, "session")
-        allowed = {"candidate_count", "close_small_cutouts"}
+        allowed = {"candidate_count", "close_small_cutouts", "reference_ids", "reference_instruction"}
         unexpected = set(body) - allowed
         if unexpected:
             raise APIError(422, "invalid_request", f"Unexpected field: {sorted(unexpected)[0]}.")
@@ -954,11 +1337,31 @@ def create_app(
         close_small_cutouts = body.get("close_small_cutouts", False)
         if not isinstance(close_small_cutouts, bool):
             raise APIError(422, "invalid_processing_settings", "close_small_cutouts must be a boolean.")
+        reference_ids = body.get("reference_ids", [])
+        if (
+            not isinstance(reference_ids, list)
+            or any(not isinstance(item, str) or not item for item in reference_ids)
+            or len(reference_ids) != len(set(reference_ids))
+        ):
+            raise APIError(422, "invalid_reference_selection", "Provide distinct reference IDs within the configured limit.")
+        reference_instruction = body.get("reference_instruction")
+        if reference_instruction is not None and (
+            not isinstance(reference_instruction, str) or not reference_instruction.strip()
+            or len(reference_instruction) > 2000 or not reference_ids
+        ):
+            raise APIError(422, "invalid_reference_selection", "A reference instruction requires references and must contain 1–2000 characters.")
+        if isinstance(reference_instruction, str):
+            try:
+                reference_instruction.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise APIError(422, "invalid_reference_selection", "The reference instruction must be valid Unicode.") from exc
         provider = image_provider
+        configuration_error = None
         if provider is None:
             try:
                 provider = _configured_image_provider()
-            except APIError:
+            except APIError as exc:
+                configuration_error = exc
                 provider = None
         settings: dict[str, object] = {
             "threshold": 128,
@@ -967,7 +1370,23 @@ def create_app(
             "close_small_cutouts": close_small_cutouts,
         }
         target = f"/api/v1/sessions/{session_id}/generations"
-        fingerprint = _fingerprint("POST", target, body, if_match)
+        fingerprint_body = dict(body)
+        if fingerprint_body.get("reference_instruction") is None:
+            fingerprint_body.pop("reference_instruction", None)
+        fingerprint = _fingerprint("POST", target, fingerprint_body, if_match)
+
+        def preflight(
+            connection: sqlite3.Connection, images: list[sqlite3.Row], brief_json: str,
+        ) -> str:
+            if configuration_error is not None:
+                raise configuration_error
+            brief = _brief_from_dict(json.loads(brief_json))
+            prompt = build_prompt(brief) + "\n\nAvoid: " + NEGATIVE_PROMPT
+            _, route_id = prepare_reference_request(
+                provider, reference_limits, prompt, candidate_count, images, reference_instruction,
+            )
+            return route_id
+
         result, replayed = store.reserve_generation(
             key,
             "POST",
@@ -977,7 +1396,11 @@ def create_app(
             expected_version,
             candidate_count,
             settings,
-            provider_available=provider is not None,
+            provider_available=provider is not None or bool(reference_ids),
+            reference_ids=reference_ids,
+            reference_instruction=reference_instruction,
+            reference_preflight=preflight,
+            max_reference_count=reference_limits.generation_references,
         )
         generation_id = result.body.get("id")
         if not isinstance(generation_id, str):
@@ -986,11 +1409,14 @@ def create_app(
             if provider is None:
                 raise ImageProviderUnavailable
             background_tasks.add_task(
-                GenerationService(store, artifact_storage, provider, deletion_service).run_generation,
+                GenerationService(
+                    store, artifact_storage, provider, deletion_service, reference_limits,
+                ).run_generation,
                 generation_id,
             )
         _set_etag(response, "session", int(result.body["session_version"]))
         response.headers["Location"] = f"/api/v1/generations/{generation_id}"
+        response.headers["Cache-Control"] = "no-store"
         return JSONResponse(
             status_code=result.status_code,
             content=result.body,
@@ -1005,7 +1431,27 @@ def create_app(
                 raise APIError(410, "generation_deleted", "The generation was deleted with its session.")
             raise APIError(404, "generation_not_found", "The generation does not exist.")
         _set_etag(response, "session", int(generation["session_version"]))
+        response.headers["Cache-Control"] = "no-store"
         return generation
+
+    @app.get("/api/v1/generations/{generation_id}/references/{index}/image")
+    def get_generation_reference_image(generation_id: str, index: int) -> Response:
+        with store._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT i.* FROM generation_references gr
+                LEFT JOIN reference_images i ON i.sha256 = gr.image_sha256
+                WHERE gr.generation_id = ? AND gr.ordinal = ?
+                """,
+                (generation_id, index),
+            ).fetchone()
+        if row is None:
+            if store.is_deleted_resource("generation", generation_id):
+                raise APIError(410, "generation_deleted", "The generation was deleted with its session.")
+            raise APIError(404, "reference_not_found", "The generation reference does not exist.")
+        if row["sha256"] is None:
+            raise APIError(410, "reference_image_corrupt", "The generation reference image is missing.")
+        return image_response(row)
 
     @app.post("/api/v1/candidates/{candidate_id}/processing-runs")
     def create_processing_run(

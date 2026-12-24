@@ -126,11 +126,20 @@ The API service needs `LITELLM_BASE_URL`, `LITELLM_API_KEY`,
 environment. Refinement can suggest an optional work title in the same chat
 response; an unavailable title does not block refinement or generation.
 Prompts and model requests are sent to the configured LiteLLM service;
-candidate images returned by it are persisted in the volume.
+candidate images returned by it are persisted in the volume. The API also
+stores raster references and can retain generation associations. The
+LiteLLM image-edit adapter is disabled by default; it can be enabled for an
+explicit test. A user-reported direct test of one IONOS/LiteLLM route
+succeeded with one reference; multiple multipart images failed. The complete
+Shape Journey integration remains unverified. References guide a result and
+do not guarantee visual consistency.
 
 The service has no API token or per-user authorization. It must remain on a
-trusted private Docker network. See the [HTTP API contract](docs/api.md) for
-the current routes, data behavior and trust boundary.
+trusted private Docker network. Sessions become eligible for deletion after
+30 days of inactivity; operation blockers can delay cleanup. Provider copies
+and backups follow their own retention policies. Revisit retention, privacy,
+and access control before any public deployment. See the
+[HTTP API contract](docs/api.md) for current routes and data behavior.
 
 ## Development
 

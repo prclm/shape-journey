@@ -12,6 +12,11 @@ downloadable run artifacts. Refinement uses the existing chat-model call and
 may return an optional work title without an additional title-only request.
 Session and artifact deletion, restart recovery for pending deletions, and
 30-day retention cleanup are also available.
+The API also supports persistent raster reference links and immutable
+generation-reference snapshots. The bundled LiteLLM image-edit adapter is
+disabled by default; an operator may explicitly enable it for testing.
+Direct tests reported by the user support one reference on a specific
+IONOS/LiteLLM route, but the complete Shape Journey route remains unverified.
 Deletion requests operate on one session or artifact at a time and do not
 accept a body.
 
@@ -70,7 +75,8 @@ Without it, the API stores its database under
   fingerprint tombstone is retained indefinitely so a forgotten key can never
   silently start paid work again.
 - Session and brief-snapshot ETags use `"session-N"`.
-- HTTP request bodies are limited to 1 MiB.
+- HTTP request bodies are limited to 1 MiB, except reference uploads, which
+  have a separately configurable limit defaulting to 1 MiB.
 - Mutations require `If-Match`. A stale session or brief version returns
   `412 precondition_failed`.
 - `session_version` increases atomically with each visible session change.
@@ -91,6 +97,48 @@ Without it, the API stores its database under
   provider operations are never removed by retention cleanup.
 
 ## Endpoints
+
+### Reference images
+
+The [reference-images draft](reference-images-proposal.md) documents the
+implemented reference upload, list, preview, copy, unlink, and capability
+routes, their configurable limits, and generation association schema. The
+contract remains subject to Open Plotter agreement. Image bytes and pinned
+snapshots are stored in SQLite and logically removed after their last link
+and snapshot disappear. Physical erasure from database pages, WAL, backups,
+or provider systems is not guaranteed.
+
+Users must be told before generation that selected references and optional
+instructions go to the configured provider, that references guide but do
+not guarantee visual consistency, and that session cleanup starts after 30
+days of inactivity subject to operation blockers. A user-reported live
+provider test succeeded with one reference, but not with multiple references;
+the complete Shape Journey integration has not been live-tested. Paid tests
+require explicit approval. Retention, privacy and access control must be
+revisited before public deployment.
+
+To opt in to an experimental LiteLLM test, set
+`SHAPEJOURNEY_LITELLM_REFERENCE_EDITS=true` in the Compose environment.
+Set `LITELLM_BASE_URL`, `LITELLM_API_KEY`, and `LITELLM_IMAGE_MODEL` to real
+values reachable from the API container; the example placeholder key and
+model and unresolved `${...}` values are rejected before handoff.
+`SHAPEJOURNEY_LITELLM_REFERENCE_MAX_COUNT` and
+`SHAPEJOURNEY_LITELLM_REFERENCE_MAX_CANDIDATES` default to `1`; increase them
+only when deliberately testing the route's actual limits. For the reported
+route, keep both at `1`: repeated multipart images failed. The client must
+set `candidate_count` within the advertised limit. Capability discovery
+reports `state: "supported"`, `reason: "operator_enabled_unverified"`, and
+`verification: "unverified"` when this override is enabled. This means the
+adapter can attempt the request, **not** that the deployed model or proxy
+was verified. Without the override, the state is `unknown` and generation
+with references is rejected. Text-only generation is unchanged.
+
+When enabled, the adapter sends normalized references as ordered multipart
+``image` fields to LiteLLM `/images/edits`, with the pinned instruction in
+the prompt. Limits apply to the entire encoded request. The API accepts PNG
+and JPEG uploads but normalizes both to PNG before provider handoff. Test with
+synthetic images; a provider may reject the request or support fewer inputs
+than configured. Never automatically repeat a potentially billable call.
 
 ### Health
 
@@ -164,6 +212,17 @@ choice/free-text answer or request early completion:
 {"finish_early":true}
 ```
 
+To include reference images in the refinement step, send the `reference_ids` field:
+
+```json
+{"answer":"A. Sitting","reference_ids":["ref_123","ref_456"]}
+```
+
+`reference_ids` is an optional array of strings. It must be distinct and contain only
+reference IDs currently linked to this session. The API validates that IDs are
+non-empty strings and unique. Include up to `max_references` as reported by
+`GET /api/v1/sessions/{session_id}/refinement/capability`.
+
 The response is `202 Accepted` with a `Location` for the durable refinement
 operation. Each successful step creates a new immutable, unapproved brief
 revision. The operation's `result_resource_id` identifies the new revision;
@@ -197,7 +256,33 @@ the provider. Replays do not repeat the call. If the provider result is
 uncertain, the operation remains `outcome_unknown` and is not retried
 automatically.
 
-### Change a brief
+### Get refinement vision capability
+
+```http
+GET /api/v1/sessions/{session_id}/refinement/capability
+```
+
+Returns the refinement vision capability for this session:
+
+```json
+{
+  "refinement_vision": {
+    "state": "supported",
+    "reason": "configured_limits_available",
+    "max_references": 4,
+    "max_image_bytes": 4194304,
+    "formats": ["image/png", "image/jpeg"],
+    "max_width_mm": 200,
+    "max_height_mm": 200
+  }
+}
+```
+
+`state` is `supported`, `unsupported`, or `unknown`. `reason` explains the state.
+`max_references` is the maximum number of reference images allowed. `max_image_bytes`
+is the maximum size per image. `formats` lists supported upload formats.
+`max_width_mm` and `max_height_mm` are the maximum image dimensions in millimeters.
+These limits reflect the configured service and provider constraints.
 
 ```http
 PATCH /api/v1/sessions/{session_id}/brief
