@@ -32,6 +32,7 @@ from .api_store import (
     ProcessingRunActive,
     ProviderOutcomeNotUnknown,
     RefinementProviderUnavailable,
+    RefinementReferenceError,
     RefinementStateConflict,
     SQLiteStore,
     SessionNotFound,
@@ -56,6 +57,7 @@ from .reference_images import (
     reference_capability,
     reference_snapshot,
     remove_unreferenced_images,
+    refinement_vision_capability,
 )
 from .refinement import ChatProvider
 from .refinement_service import RefinementService
@@ -441,6 +443,12 @@ def create_app(
             "error": {"code": exc.code, "message": exc.message},
         })
 
+    @app.exception_handler(RefinementReferenceError)
+    async def handle_refinement_reference_error(_: Request, exc: RefinementReferenceError) -> JSONResponse:
+        return JSONResponse(status_code=exc.args[0], content={
+            "error": {"code": exc.args[1], "message": exc.args[2]},
+        })
+
     @app.exception_handler(APIError)
     async def handle_api_error(_: Request, exc: APIError) -> JSONResponse:
         error: dict[str, object] = {"code": exc.code, "message": exc.message}
@@ -690,10 +698,15 @@ def create_app(
         generation_capability = reference_capability(provider, reference_limits)
         if configuration_error is not None:
             generation_capability["reason"] = "image_provider_unavailable"
+        
+        # Include refinement vision capability
+        refinement_vision = refinement_vision_capability(reference_limits)
+        
         return {"reference_images": {
             "contract": "reference-images-v1",
             "storage": "available",
             "generation": generation_capability,
+            "refinement_vision": refinement_vision,
             "limits": reference_limits.snapshot(),
         }}
 
@@ -1023,6 +1036,33 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return result
 
+
+    @app.get("/api/v1/sessions/{session_id}/refinement/capability")
+    def get_refinement_capability(session_id: str) -> dict[str, object]:
+        """Get the refinement vision capability for this session."""
+        # Verify session exists and is active
+        if store.is_deleted_resource("session", session_id):
+            raise APIError(410, "session_deleted", "The session was deleted.")
+        
+        # Check if session exists
+        try:
+            with store._connect() as connection:
+                session = connection.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+                if session is None:
+                    raise APIError(404, "session_not_found", "The session does not exist.")
+                if session["deletion_state"] != "active":
+                    raise APIError(410, "session_deleting", "The session is being deleted.")
+        except APIError:
+            raise
+        except Exception as exc:
+            raise APIError(500, "internal_error", f"Failed to verify session: {exc}")
+        
+        capability = refinement_vision_capability(reference_limits)
+        return {"refinement_vision": capability}
+
+
     @app.post("/api/v1/sessions/{session_id}/refinement")
     def refine_session(
         session_id: str,
@@ -1034,7 +1074,21 @@ def create_app(
     ) -> JSONResponse:
         key = _required_idempotency_key(idempotency_key)
         expected_version = _required_match(if_match, "session")
-        unexpected = set(body) - {"answer", "finish_early"}
+        
+        # Extract and validate reference_ids
+        reference_ids = body.get("reference_ids")
+        if reference_ids is not None:
+            if not isinstance(reference_ids, list):
+                raise APIError(422, "invalid_request", "reference_ids must be an array.")
+            if len(reference_ids) == 0:
+                raise APIError(422, "invalid_request", "reference_ids array is empty.")
+            if len(reference_ids) != len(set(reference_ids)):
+                raise APIError(422, "invalid_request", "reference_ids contains duplicate IDs.")
+            for ref_id in reference_ids:
+                if not isinstance(ref_id, str) or not ref_id.strip():
+                    raise APIError(422, "invalid_request", "Each reference_id must be a non-empty string.")
+        
+        unexpected = set(body) - {"answer", "finish_early", "reference_ids"}
         if unexpected:
             raise APIError(422, "invalid_request", f"Unexpected field: {sorted(unexpected)[0]}.")
         answer = body.get("answer")
@@ -1065,6 +1119,25 @@ def create_app(
 
         target = f"/api/v1/sessions/{session_id}/refinement"
         fingerprint = _fingerprint("POST", target, body, if_match)
+        
+        # Check refinement vision capability if images are selected
+        if reference_ids is not None and len(reference_ids) > 0:
+            capability = refinement_vision_capability(reference_limits)
+            if capability["state"] != "supported":
+                raise APIError(
+                    409,
+                    "refinement_vision_unavailable",
+                    f"Refinement vision is {capability['state']}: {capability['reason']}",
+                )
+            # Check if too many references selected
+            max_refs = capability.get("max_references")
+            if isinstance(max_refs, int) and len(reference_ids) > max_refs:
+                raise APIError(
+                    422,
+                    "invalid_request",
+                    f"Cannot select more than {max_refs} reference images.",
+                )
+        
         result, replayed = store.reserve_refinement(
             key,
             target,
@@ -1074,6 +1147,7 @@ def create_app(
             answer,
             finish_early,
             provider_available=provider is not None,
+            reference_ids=reference_ids,
         )
         operation_id = result.body.get("operation_id")
         revision = result.body.get("base_brief_revision")
@@ -1094,6 +1168,7 @@ def create_app(
                 brief_snapshot,
                 answer,
                 finish_early,
+                reference_ids,
             )
         _set_etag(response, "operation", int(result.body["operation_version"]))
         response.headers["Location"] = f"/api/v1/operations/{operation_id}"

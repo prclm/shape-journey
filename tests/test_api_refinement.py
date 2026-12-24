@@ -304,3 +304,267 @@ def test_refinement_finishes_early_and_caps_answers_at_three(tmp_path):
     assert capped_chat.calls[-1]["force_final"] is True
     assert revision["brief"]["refinement"]["completed"] is True
     assert len(revision["brief"]["refinement"]["history"]) == 3
+
+
+def test_refinement_with_reference_ids(tmp_path):
+    """Test refinement with reference images selected."""
+    from PIL import Image, ImageDraw
+    
+    chat = FakeChatProvider([
+        refinement_response(ready=True),
+    ])
+    image_provider = FakeImageProvider()
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=image_provider,
+        chat_provider=chat,
+    ))
+    session = create_session(client)
+    
+    # Upload a reference image
+    from io import BytesIO
+    from PIL import Image, ImageDraw, PngImagePlugin
+    
+    output = BytesIO()
+    Image.new("RGB", (64, 64), "white").save(output, "PNG")
+    img_bytes = output.getvalue()
+    
+    upload_response = client.post(
+        f"/api/v1/sessions/{session['id']}/references",
+        headers={"If-Match": f'"session-{session["session_version"]}"', "Idempotency-Key": "upload-ref-1", "Content-Type": "image/png"},
+        content=img_bytes,
+    )
+    assert upload_response.status_code == 201
+    ref_id = upload_response.json()["id"]
+    session_version_after_upload = upload_response.json()["session_version"]
+    
+    # Start refinement with reference_ids
+    response = start_refinement(
+        client,
+        session["id"],
+        session_version_after_upload,
+        "refine-with-refs",
+        {"reference_ids": [ref_id]},
+    )
+    assert response.status_code == 202
+    
+    # Check operation completed successfully
+    operation = client.get(response.headers["location"]).json()
+    assert operation["state"] == "succeeded"
+    
+    # Verify chat was called with reference images
+    assert len(chat.calls) == 1
+    context = chat.calls[0]
+    assert "reference_images" in context
+    assert len(context["reference_images"]) == 1
+    assert context["reference_images"][0]["id"] == ref_id
+
+
+def test_refinement_rejects_duplicate_reference_ids(tmp_path):
+    """Test that duplicate reference_ids are rejected."""
+    chat = FakeChatProvider([
+        refinement_response(ready=True),
+    ])
+    image_provider = FakeImageProvider()
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=image_provider,
+        chat_provider=chat,
+    ))
+    session = create_session(client)
+    
+    # Upload reference images
+    from io import BytesIO
+    from PIL import Image, PngImagePlugin
+    
+    output = BytesIO()
+    Image.new("RGB", (64, 64), "white").save(output, "PNG")
+    img_bytes = output.getvalue()
+    
+    upload1 = client.post(
+        f"/api/v1/sessions/{session['id']}/references",
+        headers={"If-Match": f'"session-{session["session_version"]}"', "Idempotency-Key": "upload-ref-1", "Content-Type": "image/png"},
+        content=img_bytes,
+    )
+    assert upload1.status_code == 201
+    ref1 = upload1.json()["id"]
+    
+    upload2 = client.post(
+        f"/api/v1/sessions/{session['id']}/references",
+        headers={"If-Match": f'"session-{upload1.json()["session_version"]}"', "Idempotency-Key": "upload-ref-2", "Content-Type": "image/png"},
+        content=img_bytes,
+    )
+    assert upload2.status_code == 201
+    ref2 = upload2.json()["id"]
+    
+    # Try with duplicate IDs
+    response = start_refinement(
+        client,
+        session["id"],
+        upload2.json()["session_version"],
+        "refine-dup-refs",
+        {"reference_ids": [ref1, ref1, ref2]},
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert "duplicate" in error["message"].lower()
+
+
+def test_refinement_rejects_empty_reference_ids_array(tmp_path):
+    """Test that empty reference_ids array is rejected."""
+    chat = FakeChatProvider([
+        refinement_response(ready=True),
+    ])
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(store, chat_provider=chat))
+    session = create_session(client)
+    
+    response = start_refinement(
+        client,
+        session["id"],
+        1,
+        "refine-empty-refs",
+        {"reference_ids": []},
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert "empty" in error["message"].lower()
+
+
+def test_refinement_with_invalid_reference_id(tmp_path):
+    """Test that invalid reference_id is rejected."""
+    chat = FakeChatProvider([
+        refinement_response(ready=True),
+    ])
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(store, chat_provider=chat))
+    session = create_session(client)
+    
+    response = start_refinement(
+        client,
+        session["id"],
+        1,
+        "refine-invalid-ref",
+        {"reference_ids": ["invalid-id"]},
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_reference_selection"
+
+
+def test_capabilities_include_refinement_vision(tmp_path):
+    """Test that capabilities endpoint includes refinement_vision."""
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(store))
+    
+    response = client.get("/api/v1/capabilities")
+    assert response.status_code == 200
+    data = response.json()
+    
+    assert "reference_images" in data
+    assert "refinement_vision" in data["reference_images"]
+    vision = data["reference_images"]["refinement_vision"]
+    
+    assert vision["contract"] == "refinement-vision-v1"
+    assert vision["state"] == "supported"
+    assert "reason" in vision
+    assert "max_references" in vision
+    assert vision["max_references"] > 0
+
+
+def test_get_refinement_capability_for_session(tmp_path):
+    """Test getting refinement capability for a specific session."""
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(store))
+    session = create_session(client)
+    
+    response = client.get(f"/api/v1/sessions/{session['id']}/refinement/capability")
+    assert response.status_code == 200
+    data = response.json()
+    
+    assert "refinement_vision" in data
+    vision = data["refinement_vision"]
+    assert vision["contract"] == "refinement-vision-v1"
+    assert vision["state"] == "supported"
+    assert "max_references" in vision
+
+
+def test_get_refinement_capability_session_not_found(tmp_path):
+    """Test that non-existent session returns 404."""
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(store))
+    
+    response = client.get("/api/v1/sessions/non-existent/refinement/capability")
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert error["code"] == "session_not_found"
+
+
+def test_refinement_with_answer_and_reference_ids(tmp_path):
+    """Test refinement answer with reference images."""
+    chat = FakeChatProvider([
+        refinement_response(ready=False),
+        refinement_response(ready=True),
+    ])
+    image_provider = FakeImageProvider()
+    store = SQLiteStore(tmp_path / "api.sqlite3")
+    client = TestClient(create_app(
+        store,
+        image_provider=image_provider,
+        chat_provider=chat,
+    ))
+    session = create_session(client)
+    
+    # Upload a reference image
+    from io import BytesIO
+    from PIL import Image, PngImagePlugin
+    
+    output = BytesIO()
+    Image.new("RGB", (64, 64), "white").save(output, "PNG")
+    img_bytes = output.getvalue()
+    
+    upload_response = client.post(
+        f"/api/v1/sessions/{session['id']}/references",
+        headers={"If-Match": f'"session-{session["session_version"]}"', "Idempotency-Key": "upload-ref-1", "Content-Type": "image/png"},
+        content=img_bytes,
+    )
+    assert upload_response.status_code == 201
+    ref_id = upload_response.json()["id"]
+    session_version_after_upload = upload_response.json()["session_version"]
+    
+    # First refinement step with reference
+    response = start_refinement(
+        client,
+        session["id"],
+        session_version_after_upload,
+        "refine-1",
+        {"reference_ids": [ref_id]},
+    )
+    assert response.status_code == 202
+    
+    operation = client.get(response.headers["location"]).json()
+    assert operation["state"] == "succeeded"
+    
+    # Second step with answer and reference
+    revision = client.get(operation["result_resource_id"]).json()
+    response = start_refinement(
+        client,
+        session["id"],
+        revision["session_version"],
+        "refine-2",
+        {"answer": "Standing", "reference_ids": [ref_id]},
+    )
+    assert response.status_code == 202
+    
+    operation2 = client.get(response.headers["location"]).json()
+    assert operation2["state"] == "succeeded"
+    
+    # Verify history includes answer and context
+    assert len(chat.calls) == 2
+    assert chat.calls[0].get("reference_images") is not None
+    assert chat.calls[1].get("reference_images") is not None
+    assert chat.calls[1]["history"][0]["answer"] == "Standing"

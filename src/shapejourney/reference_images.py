@@ -259,6 +259,29 @@ def reference_capability(
     return result
 
 
+def refinement_vision_capability(
+    limits: ReferenceLimits,
+) -> dict[str, object]:
+    """Return the refinement vision capability based on configured limits.
+    
+    Refinement vision is separate from image generation and uses the same underlying
+    reference image infrastructure. The capability reflects the configured limits
+    for session references used in refinement.
+    """
+    result: dict[str, object] = {
+        "contract": "refinement-vision-v1",
+        "state": "supported",
+        "reason": "configured_limits_available",
+        "max_references": limits.session_references,
+        "max_image_bytes": limits.normalized_bytes,
+        "max_side_pixels": limits.max_side_pixels,
+        "max_pixels": limits.max_pixels,
+        "max_request_bytes": limits.provider_request_bytes,
+        "formats": ["image/png", "image/jpeg"],
+    }
+    return result
+
+
 def prepare_reference_request(
     provider: ImageProvider | None,
     limits: ReferenceLimits,

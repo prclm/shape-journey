@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .api_store import SQLiteStore, SessionDeleting, StaleSession
@@ -36,6 +37,7 @@ class RefinementService:
         brief_snapshot: dict[str, Any],
         answer: str | None,
         finish_early: bool,
+        reference_ids: list[str] | None = None,
     ) -> None:
         brief = brief_snapshot["brief"]
         refinement = brief.get("refinement", {})
@@ -50,8 +52,14 @@ class RefinementService:
         dimensions = brief["constraints"]
         idea = refinement.get("original_idea") or brief["subject"]
 
+        # Get reference images for this operation if any were selected
+        reference_images: list[dict[str, Any]] = []
+        if reference_ids is not None and len(reference_ids) > 0:
+            reference_images = self.store.get_operation_references(operation_id)
+
         def provider_call() -> ProviderResult:
-            context = {
+            # Build context with text and reference images
+            context: dict[str, Any] = {
                 "idea": idea,
                 "width_mm": dimensions["width_mm"],
                 "height_mm": dimensions["height_mm"],
@@ -63,6 +71,21 @@ class RefinementService:
                 "history": history,
                 "force_final": force_final,
             }
+            
+            # Include reference images in context if available
+            if reference_images:
+                context["reference_images"] = [
+                    {
+                        "id": img["reference_id"],
+                        "sha256": img["image_sha256"],
+                        "width": img["width"],
+                        "height": img["height"],
+                        "size_bytes": img["size_bytes"],
+                        "content": img["content"],  # This will be base64 encoded by the provider
+                    }
+                    for img in reference_images
+                ]
+
             try:
                 content = self.provider.complete(
                     SYSTEM_PROMPT,

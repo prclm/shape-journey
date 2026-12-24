@@ -79,6 +79,10 @@ class RefinementStateConflict(Exception):
     pass
 
 
+class RefinementReferenceError(Exception):
+    pass
+
+
 class OperationNotFound(Exception):
     pass
 
@@ -320,6 +324,13 @@ class SQLiteStore:
                     reference_id TEXT NOT NULL,
                     image_sha256 TEXT NOT NULL REFERENCES reference_images(sha256),
                     PRIMARY KEY (generation_id, ordinal)
+                );
+                CREATE TABLE IF NOT EXISTS operation_references (
+                    operation_id TEXT NOT NULL REFERENCES operations(id),
+                    reference_id TEXT NOT NULL,
+                    reference_index INTEGER NOT NULL,
+                    PRIMARY KEY (operation_id, reference_id),
+                    UNIQUE (operation_id, reference_index)
                 );
                 """
             )
@@ -651,6 +662,7 @@ class SQLiteStore:
         answer: str | None,
         finish_early: bool,
         provider_available: bool,
+        reference_ids: list[str] | None = None,
     ) -> tuple[StoredResponse, bool]:
         operation_id = f"op_{uuid.uuid4().hex}"
 
@@ -686,6 +698,45 @@ class SQLiteStore:
                 raise RefinementStateConflict
             if not provider_available:
                 raise RefinementProviderUnavailable
+            
+            # Validate reference_ids if provided
+            if reference_ids is not None:
+                if not isinstance(reference_ids, list):
+                    raise RefinementReferenceError(422, "invalid_reference_selection", "reference_ids must be an array.")
+                if len(reference_ids) == 0:
+                    raise RefinementReferenceError(422, "invalid_reference_selection", "reference_ids array is empty.")
+                if len(reference_ids) != len(set(reference_ids)):
+                    raise RefinementReferenceError(422, "invalid_reference_selection", "reference_ids contains duplicate IDs.")
+                
+                # Check each reference_id is valid and distinct
+                for ref_id in reference_ids:
+                    if not isinstance(ref_id, str) or not ref_id.strip():
+                        raise RefinementReferenceError(422, "invalid_reference_selection", "Each reference_id must be a non-empty string.")
+                    row = connection.execute(
+                        "SELECT 1 FROM session_references WHERE id = ? AND session_id = ?",
+                        (ref_id, session_id),
+                    ).fetchone()
+                    if row is None:
+                        raise RefinementReferenceError(422, "invalid_reference_selection", f"Reference '{ref_id}' is not linked to this session.")
+                
+                # Verify image integrity for all references
+                images = connection.execute(
+                    """
+                    SELECT r.id, i.sha256, i.size_bytes, i.content IS NOT NULL as has_content
+                    FROM session_references r
+                    LEFT JOIN reference_images i ON i.sha256 = r.image_sha256
+                    WHERE r.id IN ({}) AND r.session_id = ?
+                    """.format(",".join("?" * len(reference_ids))),
+                    reference_ids + [session_id],
+                ).fetchall()
+                
+                if len(images) != len(reference_ids):
+                    raise RefinementReferenceError(422, "invalid_reference_selection", "Some references are not available in this session.")
+                
+                for img in images:
+                    if not img["has_content"]:
+                        raise RefinementReferenceError(410, "reference_image_corrupt", f"Reference '{img['id']}' is missing.")
+            
             active_operation = connection.execute(
                 """
                 SELECT 1 FROM operations
@@ -708,6 +759,18 @@ class SQLiteStore:
                 """,
                 (operation_id, target_path, fingerprint, key, session_id, now, now),
             )
+            
+            # Store reference IDs for this operation
+            if reference_ids is not None and len(reference_ids) > 0:
+                for idx, ref_id in enumerate(reference_ids):
+                    connection.execute(
+                        """
+                        INSERT INTO operation_references (operation_id, reference_id, reference_index)
+                        VALUES (?, ?, ?)
+                        """,
+                        (operation_id, ref_id, idx),
+                    )
+            
             return StoredResponse(202, {
                 "operation_id": operation_id,
                 "session_id": session_id,
@@ -877,6 +940,31 @@ class SQLiteStore:
                 "SELECT * FROM operations WHERE id = ?", (operation_id,),
             ).fetchone()
         return None if row is None else self._operation_snapshot(row)
+
+    def get_operation_references(self, operation_id: str) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT r.id, i.sha256, i.content, i.width, i.height, i.size_bytes
+                FROM operation_references o
+                JOIN session_references r ON r.id = o.reference_id
+                LEFT JOIN reference_images i ON i.sha256 = r.image_sha256
+                WHERE o.operation_id = ?
+                ORDER BY o.reference_index
+                """,
+                (operation_id,),
+            ).fetchall()
+            return [
+                {
+                    "reference_id": row["id"],
+                    "image_sha256": row["sha256"],
+                    "content": row["content"],
+                    "width": row["width"],
+                    "height": row["height"],
+                    "size_bytes": row["size_bytes"],
+                }
+                for row in rows
+            ]
 
     @staticmethod
     def _operation_snapshot(row: sqlite3.Row) -> dict[str, object]:
